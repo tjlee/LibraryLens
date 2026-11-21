@@ -9,6 +9,9 @@ Iteration 2 adds:
 - new root categories (home, library_other, applications, system) and link stubs (``link_root``);
 - allow-listed actions (``node["actions"]``) counted toward the reclaimable total;
 - ``by_kind``, ``unaccounted`` and ``disk_segments`` (whole-disk stacked bar) in the summary.
+
+Iteration 3 adds the Bazel kinds (output/install bases, repository and disk caches): safe and
+regenerable, but never trash candidates — their space comes back through the bazel actions.
 """
 from __future__ import annotations
 
@@ -49,7 +52,15 @@ DAY = 86400.0
 PERSONAL_KINDS = frozenset({"user_data", "photos_library", "ios_backup"})
 GIT_KINDS = frozenset({"git_dir", "git_repo"})
 CODE_KINDS = frozenset({"git_dir", "git_repo", "project", "build_output"})
-NO_BUMP_KINDS = PERSONAL_KINDS | GIT_KINDS | {"project"}  # quitting an app does not make these safer
+# Bazel kinds (CONTRACT "Iteration 3 — Bazel reclaim"): deletion goes through the bazel actions,
+# never through the Trash, exactly like the git kinds.
+BAZEL_KINDS = frozenset({"bazel_root", "bazel_output_base", "bazel_install_base",
+                         "bazel_repo_cache", "bazel_disk_cache"})
+BAZEL_REGEN_KINDS = frozenset({"bazel_output_base", "bazel_install_base", "bazel_repo_cache"})
+# quitting an app does not make these safer:
+NO_BUMP_KINDS = PERSONAL_KINDS | GIT_KINDS | BAZEL_KINDS | {"project"}
+# Kinds whose reason already dates the node ("not used for N days"): no "untouched for N days" clause.
+SELF_DATED_KINDS = frozenset({"vm", "build_output", "ios_backup"}) | BAZEL_KINDS
 # Hidden home folders that hold credentials: never suggested even if their tool is gone.
 SENSITIVE_DOTDIRS = frozenset({".aws", ".ssh", ".gnupg", ".azure", ".kube", ".docker", ".config",
                                ".password-store", ".gcloud", ".oci"})
@@ -70,6 +81,19 @@ SUBJECTS: Dict[str, Tuple[str, str]] = {
     "system": ("{app}", "System data"),
     "installed": ("{app} (installed software)", "Installed software"),
     "other": ("{app} data", "Data"),
+}
+# Subject phrase per Bazel kind: (the node itself, a node that only inherits the kind).
+BAZEL_SUBJECTS: Dict[str, Tuple[str, str]] = {
+    "bazel_root": ("Bazel output root {name}", "Part of the Bazel output root {name}"),
+    "bazel_output_base": ("Bazel output base for {ws}", "Part of the Bazel output base for {ws}"),
+    "bazel_install_base": ("Unpacked Bazel release (install base)",
+                           "Part of an unpacked Bazel release (install base)"),
+    "bazel_repo_cache": ("Bazel repository cache", "Part of the Bazel repository cache"),
+    "bazel_disk_cache": ("Bazel disk cache", "Part of the Bazel disk cache"),
+}
+BAZEL_SAFETY: Dict[str, str] = {
+    "bazel_root": "caution", "bazel_output_base": "safe", "bazel_install_base": "safe",
+    "bazel_repo_cache": "safe", "bazel_disk_cache": "safe",
 }
 # App names that already read as a noun phrase ("PyCharm projects", "User-installed tools (~/.local)").
 _NOUN_APP_RE = re.compile(r"(projects|folder|files|keys|config|settings|drive|trash|\))$", re.I)
@@ -125,6 +149,12 @@ ERROR_NOTE = "partially unreadable (grant Full Disk Access)"
 PERSONAL_NOTE = "move to an external drive instead"
 GIT_NOTE = "don't move it to the Trash — use the git actions"
 GIT_PART_NOTE = "do not delete by hand — use the git actions on the .git folder"
+BAZEL_NOTE = "don't move it to the Trash — use the Bazel actions"
+BAZEL_PART_NOTE = "do not delete by hand — use the Bazel actions on the folder above"
+BAZEL_ROOT_NOTE = "top-level Bazel folder — clean the individual output bases and caches inside it"
+BAZEL_DISK_NOTE = ("shared build artifacts — Bazel trims this cache itself when "
+                   "--experimental_disk_cache_gc_max_size is set")
+BAZEL_GC_NOTE = "its garbage collector has already run"
 PROJECT_NOTE = "source code — keep it; clean its build output or git data instead"
 TRASH_NOTE = "empty the Trash in Finder to free this space"
 DOWNLOADS_NOTE = "review it and delete what you no longer need"
@@ -238,6 +268,8 @@ def activity_time(node: Node, kind: Optional[str], kdet: dict) -> Optional[float
         return float(kdet["project_mtime"])
     if kind == "ios_backup" and kdet.get("last_backup"):
         return float(kdet["last_backup"])
+    if kind in BAZEL_REGEN_KINDS and kdet.get("last_used"):
+        return float(kdet["last_used"])
     return node.get("mtime")
 
 
@@ -245,8 +277,9 @@ def compute_flags(node: Node, app: Optional[dict], category: str, cutoff: float,
                   kind: Optional[str] = None, kdet: Optional[dict] = None) -> List[str]:
     """Flags in FLAG_ORDER order."""
     flags = []
-    if kind == "build_output" or (category in REGENERABLE_CATEGORIES
-                                  and kind not in PERSONAL_KINDS and kind != "vm"):
+    regenerable_category = (category in REGENERABLE_CATEGORIES
+                            and kind not in PERSONAL_KINDS and kind != "vm")
+    if kind == "build_output" or kind in BAZEL_REGEN_KINDS or regenerable_category:
         flags.append("regenerable")
     if is_orphaned(app):
         flags.append("orphaned")
@@ -330,6 +363,98 @@ def unblocked_actions(node: Node) -> List[dict]:
             if isinstance(a, dict) and not a.get("blocked") and int(a.get("frees") or 0) > 0]
 
 
+def action_note(node: Node, note: str) -> str:
+    """``note`` plus the best unblocked action of the node: "...; 'Run git gc' frees 12 GB"."""
+    acts = sorted(unblocked_actions(node),
+                  key=lambda a: (bool(a.get("frees_estimated")), -int(a.get("frees") or 0)))
+    if not acts:
+        return note
+    frees = min(int(acts[0].get("frees") or 0), _size(node) or int(acts[0].get("frees") or 0))
+    return "%s; '%s' frees %s" % (note, acts[0].get("label") or acts[0].get("id"),
+                                  frees_text(acts[0], frees))
+
+
+def _ws_label(path: Optional[str]) -> str:
+    """Workspace as shown in a subject: the last two path components ("IdeaProjects/ultimate")."""
+    parts = [p for p in (path or "").rstrip("/").split("/") if p]
+    return "/".join(parts[-2:]) if parts else "an unknown workspace"
+
+
+def _bazel_clauses(kind: str, kdet: dict, now: float) -> List[str]:
+    """State of a Bazel item in human terms, as reason clauses."""
+    clauses: List[str] = []
+    if kind == "bazel_output_base":
+        ws, state = kdet.get("workspace"), kdet.get("state")
+        if state == "running":
+            pid = kdet.get("server_pid") or kdet.get("client_pid")
+            clauses.append(("in use by a running Bazel server (pid %d)" % pid) if pid
+                           else "a Bazel server may be running (the process list is unavailable)")
+        elif state == "dead":
+            clauses.append("workspace %s is gone" % ws)
+        elif state == "unreachable":
+            clauses.append(("workspace %s cannot be checked right now (disconnected drive or share)" % ws)
+                           if ws else "the workspace it belongs to is unknown")
+        elif state == "stale":
+            clauses.append("unused for %d days" % int(kdet.get("age_days") or 0))
+        else:
+            clauses.append(("workspace %s is active" % ws) if ws else "active")
+        last = kdet.get("last_used")
+        if last and state != "stale" and state != "running":
+            clauses.append("last used " + ago(last, now))
+    elif kind == "bazel_install_base":
+        used_by = kdet.get("used_by") or []
+        if kdet.get("server_pid"):
+            clauses.append("a running Bazel server (pid %d) uses this version" % kdet["server_pid"])
+        elif used_by:
+            clauses.append("still used by %s" % _plural(len(used_by), "output base"))
+        elif kdet.get("servers_unknown"):
+            clauses.append("a Bazel server may be running (the process list is unavailable)")
+        else:
+            clauses.append("no output base uses this Bazel version")
+            if kdet.get("age_days"):
+                clauses.append("unused for %d days" % int(kdet["age_days"]))
+    elif kind == "bazel_repo_cache":
+        stats = [st for st in (kdet.get("downloads"), kdet.get("contents")) if isinstance(st, dict)]
+        old_entries = sum(int(st.get("old_entries") or 0) for st in stats)
+        old_size = sum(int(st.get("old_size") or 0) for st in stats)
+        age = max([int(st.get("max_age_days") or 0) for st in stats] or [0])
+        if old_entries:
+            clauses.append("%s in %d entr%s older than %d days"
+                           % (human(old_size), old_entries, "y" if old_entries == 1 else "ies", age))
+        elif stats:
+            clauses.append("nothing older than %d days" % age)
+    elif kind == "bazel_root":
+        bases = int(kdet.get("output_bases") or 0)
+        if bases:
+            states = ((kdet.get("dead"), "of deleted workspaces"), (kdet.get("stale"), "unused"),
+                      (kdet.get("running"), "in use"))
+            extra = ", ".join("%d %s" % (int(c), w) for c, w in states if c)
+            clauses.append(_plural(bases, "output base") + (" (%s)" % extra if extra else ""))
+        if kdet.get("install_bases"):
+            clauses.append(_plural(int(kdet["install_bases"]), "install base"))
+        if kdet.get("reclaimable"):
+            clauses.append("%s reclaimable" % human(kdet["reclaimable"]))
+    return clauses
+
+
+def _bazel_rules(node: Node, kind: str, knode: Node, own: bool,
+                 now: float) -> Tuple[str, str, List[str], Optional[str], bool]:
+    """kind_rules for the five Bazel kinds: never a trash candidate, the actions do the deleting."""
+    kdet = knode.get("details") or {}
+    safety = BAZEL_SAFETY.get(kind, "safe")
+    subj = BAZEL_SUBJECTS[kind][0 if own else 1].format(
+        ws=_ws_label(kdet.get("workspace")), name=_base(knode.get("path")))
+    if not own:
+        return safety, subj, [], BAZEL_PART_NOTE if kind in BAZEL_REGEN_KINDS else None, False
+    if kind == "bazel_root":
+        note = BAZEL_ROOT_NOTE
+    elif kind == "bazel_disk_cache":
+        note = BAZEL_DISK_NOTE + ("; " + BAZEL_GC_NOTE if kdet.get("gc") else "")
+    else:
+        note = action_note(node, BAZEL_NOTE)
+    return safety, subj, _bazel_clauses(kind, kdet, now), note, False
+
+
 def _vm_name(kdet: dict, knode: Node) -> str:
     name = kdet.get("vm_name") or _base(knode.get("path")).rsplit(".", 1)[0]
     if kdet.get("type") == "parallels" or (knode.get("path") or "").endswith(".pvm"):
@@ -388,14 +513,11 @@ def kind_rules(node: Node, kind: str, knode: Node, app: Optional[dict], stale: b
             clauses.append("git gc is running — wait until it finishes")
         elif kdet.get("fetch_running"):
             clauses.append("a git fetch is running — wait until it finishes")
-        note = GIT_NOTE
-        acts = sorted(unblocked_actions(node),
-                      key=lambda a: (bool(a.get("frees_estimated")), -int(a.get("frees") or 0)))
-        if acts:
-            frees = min(int(acts[0].get("frees") or 0), _size(node) or int(acts[0].get("frees") or 0))
-            note += "; '%s' frees %s" % (acts[0].get("label") or acts[0].get("id"),
-                                          frees_text(acts[0], frees))
+        note = action_note(node, GIT_NOTE)
         return "danger", f"{what[0].upper()}{what[1:]} of {repo}", clauses, note, False
+
+    if kind in BAZEL_KINDS:
+        return _bazel_rules(node, kind, knode, own, now)
 
     if kind == "project":
         name = _base(knode.get("path"))
@@ -495,7 +617,7 @@ def assess(node: Node, depth: int, app: Optional[dict], category: str,
     if subj is None:
         subj = subject(node, depth, category, app, ctx_name) + version_clause(app, orphaned, old_version)
     parts = [subj] + clauses
-    if stale and kind not in ("vm", "build_output", "ios_backup") \
+    if stale and kind not in SELF_DATED_KINDS \
             and not (kind == "project" and kdet.get("last_commit")):
         parts.append(f"untouched for {days_ago(node['mtime'], now)} days")
     if note:
@@ -523,6 +645,8 @@ def is_candidate(node: Node, depth: int, flags: List[str], safety: str,
         own = knode is None or knode is node
         if kind in PERSONAL_KINDS or kind in CODE_KINDS - {"build_output"} or kind == "project":
             return False
+        if kind in BAZEL_KINDS:
+            return False   # deletion goes through the bazel actions, never the Trash
         if kind == "vm":
             return stale
         if kind == "disk_image":

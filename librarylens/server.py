@@ -16,6 +16,7 @@ Endpoints:
   POST /api/trash         {"path", "force"?}
   POST /api/reveal        {"path"}
   POST /api/action        {"path", "action", "confirm": true}
+                          {"path", "action", "preview": true}  dry run: measure only, no job, no change
 """
 from __future__ import annotations
 
@@ -143,6 +144,24 @@ class App:
                 self.result = r
                 self.result_gen += 1
                 self.version += 1
+            if "bazel" not in r:
+                # A cache written by an older LibraryLens: re-annotate it (apps, detectors including
+                # Bazel, insights) instead of showing empty tabs until the user rescans. In the
+                # background, because detectors read the filesystem.
+                threading.Thread(target=self._upgrade_cache, args=(r,), daemon=True,
+                                 name="librarylens-upgrade").start()
+
+    def _upgrade_cache(self, r: dict) -> None:
+        """Bring a cache from an older version up to the current annotations, once."""
+        try:
+            with self.lock:
+                if self.result is not r:   # a scan already replaced it
+                    return
+                self._reannotate(r)
+                self.version += 1
+        except Exception as e:  # never take the server down over a stale cache
+            print("librarylens: could not re-annotate the loaded cache: %s: %s"
+                  % (type(e).__name__, e), file=sys.stderr)
 
     def root_labels(self) -> list:
         with self.lock:
@@ -506,6 +525,43 @@ class App:
                 return True
         return False
 
+    @staticmethod
+    def _bazel_base_for(r: dict, path: str) -> Optional[dict]:
+        """The innermost Bazel output base at/containing ``path`` (from ``result["bazel"]``, since
+        these often lie deeper than the scan tree), or None."""
+        best = None
+        for e in r.get("bazel") or []:
+            if not isinstance(e, dict):
+                continue
+            for b in e.get("output_bases") or []:
+                bp = _norm(str((b or {}).get("path") or ""))
+                if bp and _inside_or_equal(path, bp) and (best is None or len(bp) > len(best[0])):
+                    best = (bp, b)
+        return best[1] if best else None
+
+    def _check_bazel_in_use(self, r: dict, path: str) -> None:
+        """Refuse to trash anything inside an output base a Bazel server/client holds right now.
+
+        ``state`` from the scan may be days old, so the processes are listed again here — the same
+        rule as re-checking running apps before a trash.
+        """
+        base = self._bazel_base_for(r, path)
+        if base is None:
+            return
+        try:
+            acts = self.mod("actions")
+            live = acts.output_base_info(base["path"], acts.bazel_servers())
+        except Exception:
+            return    # inspection is best effort; never block a trash because of a failure here
+        if live.get("state") != "running":
+            return
+        pid = live.get("server_pid") or live.get("client_pid")
+        raise ApiError(HTTPStatus.CONFLICT,
+                       "a Bazel server or command is using this output base right now%s — wait for it "
+                       "to finish, or run `bazel shutdown` in %s"
+                       % ((" (pid %d)" % pid) if pid else "", live.get("workspace") or "that workspace"),
+                       use_actions=True)
+
     def _refresh_running(self, r: dict) -> None:
         """Re-check which apps run right now (``in_use`` comes from the scan, which may be days old, e.g.
         loaded from the cache at startup): fresh ``running`` flags, then insights recomputes ``in_use``."""
@@ -571,6 +627,7 @@ class App:
                         or any(a.get("kind") == "git_dir" for a in ancestors)
                         or self._in_special_git_dir(r, path)):
                     raise ApiError(HTTPStatus.CONFLICT, GIT_TRASH_MSG, use_actions=True)
+                self._check_bazel_in_use(r, path)
                 self._refresh_running(r)
                 app = self._effective_app(path)
                 if (node or {}).get("in_use"):
@@ -676,12 +733,35 @@ class App:
                 out.append(e)
         return out
 
+    @staticmethod
+    def _bazel_descriptors(r: dict, path: str) -> list:
+        """Descriptors from ``result["bazel"]``. The repo-cache ones carry the path of the cache
+        subdirectory they prune (``content_addressable`` / ``contents``), not their node's path, and
+        a Bazel item may sit deeper than the scan tree goes — in both cases the node lookup misses."""
+        out = []
+        for e in r.get("bazel") or []:
+            if not isinstance(e, dict):
+                continue
+            items = list(e.get("output_bases") or []) + list(e.get("install_bases") or [])
+            if isinstance(e.get("repo_cache"), dict):
+                items.append(e["repo_cache"])
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                for d in it.get("actions") or []:
+                    if not isinstance(d, dict):
+                        continue
+                    if _norm(str(d.get("path") or it.get("path") or "")) == path:
+                        out.append(d)
+        return out
+
     def _descriptors(self, r: dict, path: str) -> Optional[list]:
-        """Action descriptors offered for ``path`` (node["actions"], else the git_repos entry's), or
-        None if the path is unknown."""
+        """Action descriptors offered for ``path`` (node["actions"], else the git_repos / bazel
+        entry's), or None if the path is unknown."""
         node = self.mod("scanner").find_node(r, path)
         entries = self._git_entries(r, path)
-        if node is None and not entries:
+        bazel = self._bazel_descriptors(r, path)
+        if node is None and not entries and not bazel:
             for c in (r.get("summary") or {}).get("top_candidates") or []:
                 if isinstance(c, dict) and c.get("path") == path and isinstance(c.get("action"), dict):
                     return [c["action"]]
@@ -690,6 +770,8 @@ class App:
         if not descs:
             for e in entries:
                 descs.extend(d for d in e.get("actions") or [] if isinstance(d, dict))
+        if not descs:
+            descs = bazel
         return descs
 
     def _public_job(self, j: dict) -> dict:
@@ -725,16 +807,17 @@ class App:
         for k in done[:max(0, len(done) - MAX_FINISHED_JOBS)]:
             del self.jobs[k]
 
-    def run_action(self, path: Any, action: Any, confirm: Any) -> tuple:
-        """Returns (http_status, body)."""
+    def _check_action(self, path: Any, action: Any, allow_blocked: bool = False) -> tuple:
+        """Shared validation of an action request: (path, descriptor copy, root paths, result_gen).
+
+        A preview may run a blocked action's checks (that is the point of a preview), everything
+        else — known id, path inside the scanned roots, action offered for that path — always holds.
+        """
         path = _abs_path_arg(path)
         if not isinstance(action, str) or not action:
             raise ApiError(HTTPStatus.BAD_REQUEST, "'action' must be an action id")
         if action not in self.known_actions():
             raise ApiError(HTTPStatus.BAD_REQUEST, "unknown action '%s'" % action)
-        if confirm is not True:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "actions must be confirmed ('confirm': true)")
-        actions_mod = self.mod("actions")
         with self.lock:
             r = self.result
             if r is None:
@@ -748,10 +831,47 @@ class App:
             desc = next((d for d in descs if d.get("id") == action), None)
             if desc is None:
                 raise ApiError(HTTPStatus.CONFLICT, "action '%s' is not available for this item" % action)
-            if desc.get("blocked"):
+            if desc.get("blocked") and not allow_blocked:
                 raise ApiError(HTTPStatus.CONFLICT, "blocked: %s" % desc["blocked"], blocked=desc["blocked"])
-            desc = dict(desc)
-            gen = self.result_gen
+            return path, dict(desc), root_paths, self.result_gen
+
+    def preview_action(self, path: Any, action: Any) -> tuple:
+        """Dry-run one action: measure what it would free, create no job and change no state.
+
+        Returns (http_status, body). A blocked descriptor is previewed anyway (its ``blocked`` text
+        comes back in the body) — nothing is deleted, and seeing why is the point.
+        """
+        path, desc, root_paths, _gen = self._check_action(path, action, allow_blocked=True)
+        actions_mod = self.mod("actions")
+        fn = getattr(actions_mod, "preview", None)
+        if fn is None:
+            raise ApiError(HTTPStatus.NOT_IMPLEMENTED, "this build of actions.py cannot preview actions")
+        try:  # a preview walks files: never hold self.lock (or any other) while it runs
+            res = fn(action, path, list(root_paths))
+        except Exception as e:
+            traceback.print_exc()
+            raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "%s: %s" % (type(e).__name__, e))
+        if not isinstance(res, dict):
+            raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "the preview returned no result")
+        try:
+            freed = int(res.get("freed") or 0)
+        except (TypeError, ValueError):
+            freed = 0
+        body = {"ok": bool(res.get("ok")), "preview": True, "action": action, "path": path,
+                "freed": freed, "details": res.get("details") or {}, "error": res.get("error"),
+                "label": desc.get("label"), "confirm": desc.get("confirm"),
+                "safety": desc.get("safety"), "background": bool(desc.get("background")),
+                "frees": desc.get("frees"), "frees_estimated": bool(desc.get("frees_estimated"))}
+        if desc.get("blocked"):
+            body["blocked"] = desc["blocked"]
+        return HTTPStatus.OK, body
+
+    def run_action(self, path: Any, action: Any, confirm: Any) -> tuple:
+        """Returns (http_status, body)."""
+        path, desc, root_paths, gen = self._check_action(path, action)
+        if confirm is not True:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "actions must be confirmed ('confirm': true)")
+        actions_mod = self.mod("actions")
         with self.jobs_lock:
             for j in self.jobs.values():
                 if j["state"] == "running" and (_inside_or_equal(j["path"], path) or _inside_or_equal(path, j["path"])):
@@ -1019,7 +1139,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/reveal":
                 self._json(HTTPStatus.OK, self.app.reveal(data.get("path")))
             elif path == "/api/action":
-                status, body = self.app.run_action(data.get("path"), data.get("action"), data.get("confirm"))
+                if data.get("preview") is True:  # dry run: no job, no state change, no confirm needed
+                    status, body = self.app.preview_action(data.get("path"), data.get("action"))
+                else:
+                    status, body = self.app.run_action(data.get("path"), data.get("action"),
+                                                       data.get("confirm"))
                 self._json(status, body)
             else:
                 raise ApiError(HTTPStatus.NOT_FOUND, "not found")

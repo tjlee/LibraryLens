@@ -79,6 +79,153 @@ def print_report(result: dict, top: int) -> None:
             print(f"  {human(f['size']):>10}  {f['path']}")
 
 
+# --------------------------------------------------------------------------------------------------
+# bazel subcommand
+# --------------------------------------------------------------------------------------------------
+
+_BAZEL_STATE_NOTE = {
+    "dead": "workspace deleted",
+    "stale": "unused",
+    "active": "in use",
+    "running": "Bazel server running",
+    "unreachable": "workspace unreachable",
+}
+
+
+def _bazel_result(cached: bool, depth: int, quiet: bool, stale_days: int) -> dict:
+    """Scan (or load the cache) and re-run the detectors with the requested staleness cutoff."""
+    from . import detectors, scanner
+
+    if cached:
+        result = scanner.load_cache()
+        if result is None:
+            print("No cached scan yet; run without --cached.", file=sys.stderr)
+            return {}
+    else:
+        result = full_scan(depth, quiet)
+    detectors.annotate(result, bazel_stale_days=stale_days)
+    return result
+
+
+def _bazel_items(entry: dict) -> list:
+    """(label, item dict) of everything inside one output_user_root that can carry actions."""
+    items = [("output base %s" % (item.get("workspace") or item["path"]), item)
+             for item in entry.get("output_bases") or []]
+    items += [("install base %s" % item["path"], item) for item in entry.get("install_bases") or []]
+    rc = entry.get("repo_cache")
+    if rc:
+        items.append(("repository cache %s" % rc["path"], rc))
+    return items
+
+
+def print_bazel(result: dict, stale_days: int) -> list:
+    """Print what Bazel is using and return the unblocked action descriptors, biggest first."""
+    entries = result.get("bazel") or []
+    if result.get("bazel_error"):
+        print("Bazel detection failed: %s" % result["bazel_error"], file=sys.stderr)
+    if not entries:
+        print("No Bazel output roots found.")
+        return []
+    plan = []
+    for e in entries:
+        est = " (estimated)" if e.get("size_estimated") else ""
+        print("\n%s   %s%s   [%s]" % (e["path"], human(e.get("size") or 0), est, e.get("root") or "-"))
+        for b in e.get("output_bases") or []:
+            note = _BAZEL_STATE_NOTE.get(b.get("state") or "", "")
+            print("  %-11s %9s  %-5s  %s%s" % (
+                b.get("state") or "?", human(b.get("size") or 0),
+                ("%dd" % b["age_days"]) if b.get("age_days") is not None else "?",
+                b.get("workspace") or b["path"], "  (%s)" % note if note else ""))
+        for i in e.get("install_bases") or []:
+            print("  %-11s %9s  %-5s  %s" % (
+                "install" + ("*" if i.get("in_use") else ""), human(i.get("size") or 0),
+                ("%dd" % i["age_days"]) if i.get("age_days") is not None else "?", i["path"]))
+        rc = e.get("repo_cache")
+        if rc:
+            for key, what in (("downloads", "download cache"), ("contents", "repo contents")):
+                s = rc.get(key)
+                if not s:
+                    continue
+                print("  %-11s %9s  %-5s  %s: %d entries, %d older than %dd (%s)" % (
+                    "cache", human(s.get("size") or 0), "~" if s.get("estimated") else "",
+                    what, s.get("entries") or 0, s.get("old_entries") or 0,
+                    s.get("max_age_days") or 0, human(s.get("old_size") or 0)))
+        for dc in e.get("disk_caches") or []:
+            print("  %-11s %9s  %-5s  %s (Bazel's own GC %s)" % (
+                "disk cache", human(dc.get("size") or 0), "", dc["path"],
+                "has run" if dc.get("gc") else "not configured"))
+        for label, item in _bazel_items(e):
+            for a in item.get("actions") or []:
+                if a.get("blocked"):
+                    print("    - %s: blocked (%s)" % (a.get("label"), a["blocked"]))
+                else:
+                    plan.append(a)
+    plan.sort(key=lambda a: -int(a.get("frees") or 0))
+    return plan
+
+
+def bazel_command(args) -> int:
+    from . import actions
+
+    result = _bazel_result(args.cached, args.depth, args.quiet, args.stale_days)
+    if not result:
+        return 1
+    roots = [r["path"] for r in result.get("roots") or [] if r.get("path")]
+    plan = print_bazel(result, args.stale_days)
+    if not plan:
+        print("\nNothing to reclaim: no dead or stale Bazel state found.")
+        return 0
+
+    print("\n%s:" % ("Plan" if args.apply else "Dry run (nothing is deleted; pass --apply to run it)"))
+    total = 0
+    previews = []
+    for a in plan:
+        res = actions.preview(a["id"], a["path"], roots, max_age_days=args.cache_age)
+        previews.append((a, res))
+        if not res["ok"]:
+            print("  %-10s %s\n             refused: %s" % ("-", a.get("label"), res["error"]))
+            continue
+        d = res.get("details") or {}
+        extra = ""
+        if d.get("files"):
+            extra = ", %d files" % d["files"]
+        if d.get("estimated"):
+            extra += " (estimate)"
+        print("  %10s  %s%s" % (human(res["freed"]), a.get("label"), extra))
+        total += int(res["freed"] or 0)
+    print("  %10s  total" % human(total))
+
+    if not args.apply:
+        return 0
+    runnable = [(a, r) for a, r in previews if r["ok"]]
+    if not runnable:
+        print("\nNothing can be applied.")
+        return 1
+    if not args.yes:
+        print("\nThis permanently deletes the items above (%s). Bazel regenerates them on the next "
+              "build." % human(total))
+        try:
+            answer = input("Type 'yes' to continue: ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer != "yes":
+            print("Cancelled.")
+            return 1
+    freed = 0
+    failed = 0
+    for a, _preview in runnable:
+        print("\n==> %s" % a.get("label"))
+        res = actions.run(a["id"], a["path"], roots, on_output=lambda s: print("    " + s),
+                          max_age_days=args.cache_age)
+        if res["ok"]:
+            freed += int(res["freed"] or 0)
+            print("    freed %s" % human(res["freed"]))
+        else:
+            failed += 1
+            print("    failed: %s" % res["error"], file=sys.stderr)
+    print("\nFreed %s%s." % (human(freed), "; %d action(s) failed" % failed if failed else ""))
+    return 1 if failed else 0
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="librarylens", description=__doc__)
     sub = p.add_subparsers(dest="cmd")
@@ -90,7 +237,20 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--depth", type=int, default=3)
     sc.add_argument("--cached", action="store_true", help="use the last scan instead of rescanning")
     sc.add_argument("-q", "--quiet", action="store_true")
+    sb = sub.add_parser("bazel", help="report Bazel output bases and caches, and reclaim the dead ones")
+    sb.add_argument("--apply", action="store_true", help="actually delete (default: dry run)")
+    sb.add_argument("--yes", action="store_true", help="with --apply, skip the confirmation prompt")
+    sb.add_argument("--stale-days", type=int, default=30, dest="stale_days",
+                    help="an output base unused this long counts as stale (default: 30)")
+    sb.add_argument("--cache-age", type=int, default=None, dest="cache_age",
+                    help="prune repository cache entries older than N days (default: 60, minimum 7)")
+    sb.add_argument("--cached", action="store_true", help="use the last scan instead of rescanning")
+    sb.add_argument("--depth", type=int, default=3)
+    sb.add_argument("-q", "--quiet", action="store_true")
     args = p.parse_args(argv)
+
+    if args.cmd == "bazel":
+        return bazel_command(args)
 
     if args.cmd == "scan":
         if args.cached:

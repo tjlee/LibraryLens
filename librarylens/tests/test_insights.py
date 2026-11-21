@@ -840,3 +840,257 @@ class InsightsV2Test(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# =========================================================================== iteration 3: Bazel
+
+MB = f"{JB}/MonorepoBazel"          # an output_user_root inside ~/Library/Caches (category "cache")
+DEAD = f"{MB}/00000000000000000000000000000001"
+RUN = f"{MB}/00000000000000000000000000000002"
+STALE = f"{MB}/00000000000000000000000000000003"
+ACTIVE = f"{MB}/00000000000000000000000000000004"
+INST = f"{MB}/install/0000000000000000000000000000000a"
+REPOC = f"{MB}/cache/repos/v1"
+DISKC = f"{JB}/monorepo-bazel-cache"
+WS = f"{H}/IdeaProjects/ultimate263"
+
+
+def ob_details(path: str, state: str, size: float, workspace: Optional[str] = WS,
+               ws_state: str = "exists", age_days: Optional[int] = 5,
+               server_pid: Optional[int] = None, last_used: Optional[float] = FRESH) -> dict:
+    return {"path": path, "workspace": workspace, "workspace_state": ws_state, "state": state,
+            "server_pid": server_pid, "client_pid": None, "install_base": INST,
+            "last_used": last_used, "age_days": age_days, "size": int(size),
+            "size_estimated": False, "root": MB, "servers_unknown": False}
+
+
+def ob_action(path: str, size: float, label: str, blocked: Optional[str] = None) -> dict:
+    return {"id": "bazel_delete_output_base", "path": path, "label": label, "frees": int(size),
+            "frees_estimated": False, "safety": "safe", "blocked": blocked, "background": True,
+            "confirm": "?"}
+
+
+def cache_stats(path: str, kind: str, size: float, old_entries: int, old_size: float) -> dict:
+    return {"path": path, "kind": kind, "entries": 26576, "size": int(size), "freeable": int(size),
+            "old_entries": old_entries, "old_size": int(old_size), "old_estimated": False,
+            "estimated": True, "sampled": 200, "max_age_days": 60, "oldest": OLD, "newest": FRESH}
+
+
+def make_bazel() -> dict:
+    jb_app = app("IntelliJ IDEA", running=True)
+    dead = n(DEAD, 20 * G, kind="bazel_output_base",
+             details=ob_details(DEAD, "dead", 20 * G, ws_state="missing", age_days=120,
+                                last_used=OLD),
+             actions=[ob_action(DEAD, 20 * G,
+                                "Delete output base of deleted workspace IdeaProjects/ultimate263")],
+             children=[n(f"{DEAD}/execroot", 12 * G, mtime=OLD)])
+    run = n(RUN, 8 * G, kind="bazel_output_base",
+            details=ob_details(RUN, "running", 8 * G, workspace=f"{H}/IdeaProjects/monorepo",
+                               age_days=0, server_pid=4242),
+            actions=[ob_action(RUN, 8 * G, "Delete output base IdeaProjects/monorepo",
+                               blocked="a Bazel server (pid 4242) is using this output base; "
+                                       "run `bazel shutdown` first")])
+    stale = n(STALE, 6 * G, mtime=OLD, kind="bazel_output_base",
+              details=ob_details(STALE, "stale", 6 * G, workspace=f"{H}/IdeaProjects/wt-7",
+                                 age_days=140, last_used=OLD),
+              actions=[ob_action(STALE, 6 * G, "Delete output base IdeaProjects/wt-7 "
+                                               "(unused for 140 days)")])
+    active = n(ACTIVE, 4 * G, kind="bazel_output_base",
+               details=ob_details(ACTIVE, "active", 4 * G, workspace=f"{H}/IdeaProjects/ultimate"),
+               actions=[])
+    install = n(f"{MB}/install", 0.5 * G, children=[
+        n(INST, 0.4 * G, mtime=OLD, kind="bazel_install_base",
+          details={"path": INST, "root": MB, "in_use": False, "used_by": [], "server_pid": None,
+                   "servers_unknown": False, "last_used": OLD, "age_days": 200,
+                   "size": int(0.4 * G), "size_estimated": False},
+          actions=[{"id": "bazel_delete_install_base", "path": INST,
+                    "label": "Delete unused Bazel install base 00000000", "frees": int(0.4 * G),
+                    "frees_estimated": False, "safety": "safe", "blocked": None,
+                    "background": True, "confirm": "?"}])])
+    repo_cache = n(REPOC, 39 * G, kind="bazel_repo_cache",
+                   details={"path": REPOC, "root": MB, "size": int(39 * G), "size_estimated": True,
+                            "downloads": cache_stats(f"{REPOC}/content_addressable", "downloads",
+                                                     26 * G, 1234, 20 * G),
+                            "contents": cache_stats(f"{REPOC}/contents", "contents", 13 * G, 0, 0)},
+                   actions=[
+                       {"id": "bazel_prune_repo_cache", "path": f"{REPOC}/content_addressable",
+                        "label": "Prune download cache: 1234 entries older than 60 days",
+                        "frees": int(20 * G), "frees_estimated": False, "safety": "safe",
+                        "blocked": None, "background": True, "confirm": "?"},
+                       {"id": "bazel_prune_repo_contents", "path": f"{REPOC}/contents",
+                        "label": "Prune repo contents cache: 0 entries older than 60 days",
+                        "frees": 0, "frees_estimated": False, "safety": "safe",
+                        "blocked": "nothing in this cache is older than 60 days",
+                        "background": True, "confirm": "?"}],
+                   children=[n(f"{REPOC}/contents", 13 * G, mtime=OLD)])
+    bazel_root = n(MB, 78 * G, app=jb_app, kind="bazel_root",
+                   details={"path": MB, "output_bases": 4, "install_bases": 1, "dead": 1,
+                            "stale": 1, "running": 1, "reclaimable": int(26.4 * G)},
+                   children=[dead, run, stale, active, install,
+                             n(f"{MB}/cache", 39 * G, children=[
+                                 n(f"{MB}/cache/repos", 39 * G, children=[repo_cache])])])
+    disk_cache = n(DISKC, 25 * G, mtime=OLD, app=jb_app, kind="bazel_disk_cache",
+                   details={"path": DISKC, "root": MB, "gc": True, "size": int(25 * G),
+                            "size_estimated": False})
+    caches = root("Caches", "cache", n(C, 103 * G, children=[
+        n(JB, 103 * G, app=jb_app, children=[bazel_root, disk_cache])]))
+    return {"scanned_at": NOW, "duration_s": 1.0, "home": H, "roots": [caches]}
+
+
+class BazelInsightsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.r = make_bazel()
+        insights.annotate(self.r, stale_days=90, now=NOW)
+        self.s = self.r["summary"]
+        self.trash = {c["path"] for c in self.s["top_candidates"] if "action" not in c}
+
+    def f(self, path: str) -> dict:
+        return find(self.r, path)
+
+    def test_every_node_annotated(self) -> None:
+        for x in walk(self.r["roots"][0]):
+            self.assertIn(x["safety"], insights.SAFETY_LEVELS)
+            self.assertTrue(x["reason"])
+
+    def test_output_base_of_deleted_workspace(self) -> None:
+        b = self.f(DEAD)
+        self.assertEqual(b["safety"], "safe")
+        self.assertIn("regenerable", b["flags"])
+        self.assertEqual(b["reason"],
+                         "Bazel output base for IdeaProjects/ultimate263 — "
+                         f"workspace {WS} is gone — last used 200 days ago — "
+                         "don't move it to the Trash — use the Bazel actions; "
+                         "'Delete output base of deleted workspace IdeaProjects/ultimate263' "
+                         "frees 20.0 GB")
+        self.assertNotIn(DEAD, self.trash)      # deletion goes through the action, never the Trash
+        self.assertFalse(b["in_use"])           # IntelliJ running does not matter here
+
+    def test_output_base_in_use_mentions_no_action(self) -> None:
+        b = self.f(RUN)
+        self.assertEqual(b["safety"], "safe")
+        self.assertIn("in use by a running Bazel server (pid 4242)", b["reason"])
+        self.assertNotIn("frees", b["reason"])  # its action is blocked
+        self.assertIn("use the Bazel actions", b["reason"])
+        self.assertNotIn(RUN, self.trash)
+
+    def test_output_base_stale_and_active(self) -> None:
+        st = self.f(STALE)
+        self.assertEqual(st["flags"], ["regenerable", "stale"])
+        self.assertIn("unused for 140 days", st["reason"])
+        self.assertNotIn("untouched for", st["reason"])   # the state clause already dates it
+        self.assertIn("'Delete output base IdeaProjects/wt-7 (unused for 140 days)' frees 6.0 GB",
+                      st["reason"])
+        self.assertNotIn(STALE, self.trash)
+        ac = self.f(ACTIVE)
+        self.assertEqual(ac["safety"], "safe")
+        self.assertEqual(ac["reason"], "Bazel output base for IdeaProjects/ultimate — "
+                                       f"workspace {H}/IdeaProjects/ultimate is active — "
+                                       "last used 2 days ago — "
+                                       "don't move it to the Trash — use the Bazel actions")
+        self.assertNotIn(ACTIVE, self.trash)
+
+    def test_child_of_an_output_base_inherits_the_kind(self) -> None:
+        c = self.f(f"{DEAD}/execroot")
+        self.assertEqual(c["safety"], "safe")
+        self.assertIn("regenerable", c["flags"])
+        self.assertEqual(c["reason"], "Part of the Bazel output base for IdeaProjects/ultimate263 — "
+                                      "do not delete by hand — use the Bazel actions on the "
+                                      "folder above")
+        self.assertNotIn(f"{DEAD}/execroot", self.trash)
+
+    def test_install_base(self) -> None:
+        i = self.f(INST)
+        self.assertEqual(i["safety"], "safe")
+        self.assertIn("regenerable", i["flags"])
+        self.assertEqual(i["reason"], "Unpacked Bazel release (install base) — no output base uses "
+                                      "this Bazel version — unused for 200 days — don't move it to "
+                                      "the Trash — use the Bazel actions; 'Delete unused Bazel "
+                                      "install base 00000000' frees 400 MB")
+        self.assertNotIn(INST, self.trash)
+
+    def test_repo_cache(self) -> None:
+        c = self.f(REPOC)
+        self.assertEqual(c["safety"], "safe")
+        self.assertIn("regenerable", c["flags"])
+        self.assertEqual(c["reason"], "Bazel repository cache — 20.0 GB in 1234 entries older than "
+                                      "60 days — don't move it to the Trash — use the Bazel "
+                                      "actions; 'Prune download cache: 1234 entries older than 60 "
+                                      "days' frees 20.0 GB")
+        self.assertNotIn(REPOC, self.trash)
+        self.assertIn("Part of the Bazel repository cache", self.f(f"{REPOC}/contents")["reason"])
+
+    def test_repo_cache_with_nothing_old(self) -> None:
+        r = make_bazel()
+        cache = find(r, REPOC)
+        cache["details"]["downloads"] = cache_stats(f"{REPOC}/content_addressable", "downloads",
+                                                    26 * G, 0, 0)
+        for a in cache["actions"]:
+            a["frees"], a["blocked"] = 0, "nothing in this cache is older than 60 days"
+        insights.annotate(r, stale_days=90, now=NOW)
+        self.assertIn("nothing older than 60 days", find(r, REPOC)["reason"])
+        self.assertNotIn("frees", find(r, REPOC)["reason"])
+        self.assertEqual(r["summary"]["actions_reclaimable"], int(26.4 * G))  # bases only
+
+    def test_disk_cache(self) -> None:
+        d = self.f(DISKC)
+        self.assertEqual(d["safety"], "safe")
+        self.assertEqual(d["reason"], "Bazel disk cache — shared build artifacts — Bazel trims this "
+                                      "cache itself when --experimental_disk_cache_gc_max_size is "
+                                      "set; its garbage collector has already run")
+        self.assertNotIn(DISKC, self.trash)     # stale and regenerable, but Bazel owns it
+        r = make_bazel()
+        find(r, DISKC)["details"]["gc"] = False
+        insights.annotate(r, stale_days=90, now=NOW)
+        self.assertNotIn("garbage collector has already run", find(r, DISKC)["reason"])
+
+    def test_bazel_root(self) -> None:
+        b = self.f(MB)
+        self.assertEqual(b["safety"], "caution")
+        self.assertEqual(b["reason"], "Bazel output root MonorepoBazel — 4 output bases (1 of "
+                                      "deleted workspaces, 1 unused, 1 in use) — 1 install base — "
+                                      "26.4 GB reclaimable — top-level Bazel folder — clean the "
+                                      "individual output bases and caches inside it")
+        self.assertNotIn(MB, self.trash)
+
+    def test_summary(self) -> None:
+        self.assertEqual(self.s["by_kind"]["bazel_root"], 78 * G)
+        self.assertEqual(self.s["by_kind"]["bazel_output_base"], int((20 + 8 + 6 + 4) * G))
+        self.assertEqual(self.s["by_kind"]["bazel_install_base"], int(0.4 * G))
+        self.assertEqual(self.s["by_kind"]["bazel_repo_cache"], 39 * G)
+        self.assertEqual(self.s["by_kind"]["bazel_disk_cache"], 25 * G)
+        # unblocked, exact: dead base + stale base + install base + download cache prune
+        self.assertEqual(self.s["actions_reclaimable"], int((20 + 6 + 0.4 + 20) * G))
+        self.assertEqual(self.s["actions_reclaimable_estimated"], 0)
+        self.assertEqual(self.s["actions_blocked_frees"], 8 * G)
+        self.assertEqual(self.s["action_count"], 4)
+        # nothing in the Bazel tree is offered for trash, so nothing is counted twice
+        self.assertEqual(self.s["trash_reclaimable"], 0)
+        self.assertEqual(self.s["candidate_count"], 0)
+        self.assertEqual(self.s["reclaimable"], self.s["actions_reclaimable"])
+        paths = [c["path"] for c in self.s["top_candidates"]]
+        self.assertEqual(sorted(paths), sorted([DEAD, RUN, STALE, INST, REPOC]))
+
+    def test_bazel_kinds_outside_a_cache_root(self) -> None:
+        # the default output_user_root lives in /private/var/tmp (category "other"): same verdicts
+        r = make_bazel()
+        caches = r["roots"][0]
+        caches["category"] = "other"
+        insights.annotate(r, stale_days=90, now=NOW)
+        b = find(r, DEAD)
+        self.assertEqual(b["safety"], "safe")
+        self.assertIn("regenerable", b["flags"])
+        self.assertEqual(r["summary"]["actions_reclaimable"], int((20 + 6 + 0.4 + 20) * G))
+
+    def test_state_when_processes_cannot_be_listed(self) -> None:
+        r = make_bazel()
+        base = find(r, ACTIVE)
+        base["details"].update(state="running", server_pid=None, servers_unknown=True)
+        inst = find(r, INST)
+        inst["details"]["servers_unknown"] = True
+        inst["actions"][0]["blocked"] = ("could not list processes, so a running Bazel server "
+                                         "cannot be ruled out")
+        insights.annotate(r, stale_days=90, now=NOW)
+        for path in (ACTIVE, INST):
+            self.assertIn("a Bazel server may be running (the process list is unavailable)",
+                          find(r, path)["reason"])
+        self.assertNotIn("frees", find(r, INST)["reason"])

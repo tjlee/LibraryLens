@@ -114,6 +114,8 @@ def reveal_in_finder(path: str) -> None
 ```python
 def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None
 ```
+(Iteration 2+: `server.py` also imports `pipeline`, `actions` and `disk`, all lazily through
+`App.mod(name)`, which is what lets tests inject stubs with `App(modules={...})`.)
 
 ---
 
@@ -307,3 +309,190 @@ Actions:
   garbage, packs, prunable worktrees, action buttons with confirm modals and live job output);
   kind badges in the folder table; per-root rescan button; cancel scan button; link stubs
   (`link_root`) navigate to the other root.
+
+---
+
+# Iteration 3 — Bazel reclaim
+
+Goal: account for Bazel's disk use the way it is actually laid out, and offer safe cleanup of the parts
+Bazel never cleans by itself. Measured on this machine (2026-11-20, ~107 GB of Bazel data):
+
+| Place | Size | Cleaned by Bazel? |
+|---|---|---|
+| `~/Library/Caches/JetBrains/MonorepoBazel/<md5>` x 8 (output bases) | 35 GB | no |
+| `…/MonorepoBazel/cache/repos/v1/content_addressable` (download cache) | 26 GB | **no GC at all** |
+| `…/MonorepoBazel/cache/repos/v1/contents` (repo contents cache) | 13 GB | yes, `--repo_contents_cache_gc_max_age` (14d) |
+| `…/MonorepoBazel/install/<md5>` x 4 (install bases) | 0.4 GB | yes, `--experimental_install_base_gc_max_age` (30d) |
+| `~/Library/Caches/JetBrains/monorepo-bazel-cache` (disk cache) | 25 GB | yes, repo sets `gc_max_size=32G`, `gc_max_age=28d` |
+| `/private/var/tmp/_bazel_<user>` (default root, unused since 2025-08) | 3.3 GB | no |
+
+One output base belonged to a deleted workspace (`~/IdeaProjects/ultimate263`) and six to worktrees of
+a Branch Deck pool: **one output base per workspace path** is what multiplies the cost.
+
+Layout facts the code relies on (verified, Bazel 9.3.1-jb):
+- An output base contains `DO_NOT_BUILD_HERE` (one line: the workspace path) and `README` whose first
+  line is `WORKSPACE: <path>`; its `install` entry is a **symlink** to `<root>/install/<md5>`, and
+  `external/` holds files **hard-linked** into the repo contents cache. Never follow symlinks here, and
+  count only `st_nlink <= 1` files as freed.
+- A server leaves `<base>/server/cmdline` + `jvm.out`, and `<base>/lock` with `pid=<n>` / `owner=client`.
+  There is no `server.pid.txt` in this version, so liveness must come from `ps` (a server JVM has
+  `--output_base=<path>` and `--install_base=<path>` on its command line); the `lock` pid is a second,
+  cheap signal.
+- Repo download cache entries are `content_addressable/<algo>/<hash>/file` (copies, `nlink == 1`);
+  repo contents cache entries are `contents/<hash>/{<uuid>/,<uuid>.recorded_inputs}` (shared with
+  `external/` by hard links, so deleting one never breaks a live output base).
+- A disk cache directory has `ac/` and `cas/` children (and `gc/` once GC ran).
+
+## Ownership (iteration 3)
+
+| File | Owner |
+|---|---|
+| `actions.py` (bazel actions), `detectors.py` (bazel detection), `CONTRACT.md` | lead |
+| `insights.py` (bazel kinds) | agent A |
+| `server.py`, `static/index.html` | agent D |
+| `__main__.py` (`bazel` subcommand) | lead |
+
+No new modules and no new imports between modules: detection lives in `detectors.py` (which already
+imports `actions`), the operations in `actions.py` (still importing nothing from the package).
+
+## Detector kinds (detectors.py)
+
+`node["kind"]` gains five Bazel kinds, each with `node["details"]`:
+
+- `bazel_root` — an `output_user_root`: a directory with at least one output-base child, or with
+  `install/<md5>` plus `cache/repos`. Details: `{"output_bases": n, "install_bases": n,
+  "dead": n, "stale": n, "running": n, "reclaimable": int}`.
+- `bazel_output_base` — a directory holding `DO_NOT_BUILD_HERE`. An `active` one (workspace there,
+  recently used) gets **no** action descriptor at all; the other states get one, blocked or not.
+  Details (= one `BazelBase`):
+  ```python
+  {"path": "/Users/x/Library/Caches/.../<md5>",
+   "workspace": "/Users/x/proj",            # from DO_NOT_BUILD_HERE, else README "WORKSPACE:"
+   "workspace_state": "exists" | "missing" | "out_of_reach" | "unknown",  # unknown: no marker content
+   "state": "running" | "dead" | "stale" | "active" | "unreachable",
+   "servers_unknown": bool,       # `ps` failed: treated as "running", i.e. nothing may be deleted
+   "server_pid": int | None,      # bazel server JVM found in `ps` for this output base
+   "client_pid": int | None,      # pid= from <base>/lock, if that process is alive
+   "install_base": str | None,    # target of the `install` symlink
+   "last_used": float | None,     # newest of: base mtime, lock, command.profile.gz, server/
+   "age_days": int | None, "size": int, "size_estimated": bool, "root": "<output_user_root>"}
+  ```
+  `state`: `running` if a server/client is alive **or if `ps` failed** (`servers_unknown`, so a server
+  cannot be ruled out); else `unreachable` if the workspace is out of reach or unknown;
+  else `dead` if the workspace is gone; else `stale` if `last_used` is older than `BAZEL_STALE_DAYS`
+  (30, parameter of `annotate`); else `active`.
+- `bazel_install_base` — `<root>/install/<md5>`. Details: `{"path", "root", "in_use": bool, "used_by":
+  [paths of output bases whose `install` symlink points here], "server_pid": int | None,
+  "servers_unknown": bool, "last_used", "age_days", "size", "size_estimated"}`.
+- `bazel_repo_cache` — `<root>/cache/repos/v1` (or `<root>/cache` when `repos/v1` is absent). Details:
+  `{"path", "root", "size", "size_estimated", "downloads": CacheStats | None,
+  "contents": CacheStats | None}` where
+  ```python
+  CacheStats = {"path", "kind", "entries": int,
+                "size": int,          # total allocated bytes, EXTRAPOLATED from `sampled` entries
+                "freeable": int,      # same, counting only st_nlink <= 1 bytes
+                "old_entries": int, "old_size": int,   # EXACT unless old_estimated
+                "old_estimated": bool, "estimated": bool, "sampled": int,
+                "max_age_days": int, "oldest": float | None, "newest": float | None}
+  ```
+  `old_*` counts entries whose mtime is older than `max_age_days` (`BAZEL_CACHE_MAX_AGE_DAYS`, 60).
+  Entry sizes are heavy-tailed (a sample of 200 of 26 576 repo-contents entries said 1.6 GB where the
+  truth was 13.4 GB), so **every old entry is measured for real** and only the cosmetic `size` total is
+  sampled. An action's `frees` therefore comes from `old_size`, and `frees_estimated` from
+  `old_estimated` (set only when a deadline cut the exact pass short).
+- `bazel_disk_cache` — a directory with `ac/` and `cas/`. Details: `{"path", "root": str | None,
+  "gc": bool, "size", "size_estimated"}` (`gc`: a `gc/` subdirectory exists, i.e. Bazel's own GC has
+  run). **Read-only: no action.**
+
+`result["bazel"]`: one entry per `output_user_root`, biggest first:
+```python
+{"path", "root": "<scan root label>", "size": int, "size_estimated": bool,
+ "output_bases": [BazelBase + {"actions": [...]}, ...],      # biggest first
+ "install_bases": [...], "repo_cache": {...} | None, "disk_caches": [{"path","root","size","size_estimated","gc"}],
+ "reclaimable": int,                    # exact frees of its unblocked actions
+ "reclaimable_estimated": int,          # the estimated ones, kept apart (as insights does)
+ "servers": [{"pid", "output_base", "workspace"}]}
+```
+Discovery must stay cheap (whole bazel pass ≤ ~2 s, budget-checked, never a full tree walk): candidates
+are scan roots of category `bazel`, tree nodes whose name contains `bazel` (case-insensitive) or is
+32 hex characters, and the parents of those; each candidate gets one `os.scandir`. Sizes come from the
+scan tree when the node is there; otherwise from a bounded walk (`size_estimated: True`), and cache
+statistics are sampled when a cache has more entries than the budget allows.
+
+## Bazel actions (actions.py)
+
+```python
+BAZEL_ACTION_IDS = ("bazel_delete_output_base", "bazel_delete_install_base",
+                    "bazel_prune_repo_cache", "bazel_prune_repo_contents")
+ACTION_IDS = ("git_delete_temp_packs", "git_worktree_prune", "git_gc") + BAZEL_ACTION_IDS
+BAZEL_MIN_AGE_S = 86400          # never delete anything used in the last 24 h
+BAZEL_STALE_DAYS = 30            # output/install bases older than this may be deleted
+BAZEL_CACHE_MAX_AGE_DAYS = 60    # repo cache entries older than this may be pruned
+```
+All four delete permanently and in the background (`"background": True`), because these are build
+caches that Bazel regenerates and because a Trash entry would not free the space. Every one of them:
+- re-validates the target at run time (`validate_bazel_*`), refusing symlinks, anything not strictly
+  inside an allowed root, and anything that does not carry its marker file/structure;
+- refuses while a Bazel server or client holds the target (`bazel_servers()` from `ps`, `<base>/lock`),
+  re-checking during a long deletion and stopping if one appears;
+- never follows a symlink while deleting and counts freed bytes only for `st_nlink <= 1`;
+- appends one JSON line to `~/.librarylens/actions.log`.
+
+```python
+def run(action_id, path, allowed_roots, on_output=None, dry_run=False, max_age_days=None) -> dict
+def preview(action_id, path, allowed_roots, on_output=None, max_age_days=None) -> dict
+def validate_target(action_id, path, allowed_roots) -> (target, error)   # per-action validation
+def measure_tree(path, limit=20000, deadline=None) -> {"size","unshared","files","newest","truncated"}
+```
+`max_age_days` (>= 7) overrides the cutoff of the two prune actions; the server does not pass it,
+the CLI does.
+The two repo-cache actions hang off the `bazel_repo_cache` node but their descriptor `path` is the
+**subdirectory** they prune (`<cache>/content_addressable`, `<cache>/contents`), not the node path —
+UI and CLI must post `action["path"]`, not the node's. Bazel items also often lie deeper than the
+scan tree (`max_depth`), so they have no node at all: `server.App._descriptors` therefore falls back
+to the descriptors in `result["bazel"]` (output bases, install bases, repo cache) after the node and
+`git_repos` lookups. Without that fallback no Bazel action can be posted.
+
+`dry_run=True` performs every check and every measurement but no deletion, and returns
+`{"ok", "error", "freed": <would free>, "details": {"dry_run": True, "would_delete": [...], ...}}`.
+It is logged with `"dry_run": true`. The git actions accept the flag too
+(`git_gc` reports `"dry_run"` without running gc).
+
+- `bazel_delete_output_base` — path = the output base. Blocked when a server/client is alive, when
+  the workspace exists and `last_used` is newer than `BAZEL_STALE_DAYS`, when the workspace is out of
+  reach, or when `last_used` is newer than `BAZEL_MIN_AGE_S`. `frees` = size of the base.
+- `bazel_delete_install_base` — path = `install/<md5>`. Blocked when a running server uses it, when an
+  existing output base's `install` symlink points at it, or when it is newer than `BAZEL_MIN_AGE_S`.
+- `bazel_prune_repo_cache` — path = the repo cache dir (or its `content_addressable`). Deletes
+  `content_addressable/<algo>/<hash>` entries older than `BAZEL_CACHE_MAX_AGE_DAYS`. Not blocked by a
+  running server (entries are copies); the next build re-downloads what it needs.
+- `bazel_prune_repo_contents` — path = the repo cache dir (or its `contents`). Deletes
+  `contents/<hash>` entries older than `BAZEL_CACHE_MAX_AGE_DAYS`. Its `confirm` text says Bazel
+  normally does this itself (`--repo_contents_cache_gc_max_age`, 14 d).
+
+## Insights (agent A)
+
+- `bazel_output_base`: `safe` + `regenerable`. Subject `Bazel output base for <workspace name>`, with
+  the state as a clause (`workspace is gone`, `not used for N days`, `in use by a running Bazel server`).
+  Not a trash candidate (`is_candidate` → False): deletion goes through the action, like git.
+- `bazel_install_base`, `bazel_repo_cache`: `safe` + `regenerable`, not trash candidates.
+- `bazel_disk_cache`: `safe`, not a candidate, note "Bazel trims this cache itself when
+  `--experimental_disk_cache_gc_max_size` is set" (plus "GC has run" when `details["gc"]`).
+- `bazel_root`: `caution`, note "clean individual output bases / caches inside it", not a candidate.
+- Children of these kinds inherit the kind (nearest wins) and get "Part of …" subjects, never candidates.
+- `summary["by_kind"]` gains the new kinds; their `frees` already flows into `actions_reclaimable`.
+
+## Server / UI / CLI
+
+- `POST /api/action` accepts `"preview": true` — runs `actions.preview(...)` synchronously (outside
+  every lock: it walks files), creates no job and changes no state. `confirm` is not required, and a
+  blocked descriptor may be previewed (seeing why is the point). Body:
+  `{"ok","preview":true,"action","path","freed","details","error","label","confirm","safety",
+  "background","frees","frees_estimated"}` plus `"blocked"` when the descriptor is blocked. A dry run
+  that reports `ok:false` is still HTTP 200 (information, not a server error).
+- UI: a **Bazel** tab from `result["bazel"]` — per output_user_root, a table of output bases (workspace,
+  state badge, size, last used) with per-row actions, plus the repo cache, install bases and the
+  (read-only) disk cache. Action buttons first show the preview, then ask for confirmation.
+- CLI: `python3 -m librarylens bazel [--cached] [--apply] [--stale-days N] [--cache-age N]`.
+  Without `--apply` it is a dry run and prints what would be deleted; `--apply` runs the unblocked
+  actions in the same order and prints what each one freed.

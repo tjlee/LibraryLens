@@ -1,11 +1,15 @@
-"""Allow-listed maintenance actions besides Move to Trash (currently: git cleanup).
+"""Allow-listed maintenance actions besides Move to Trash (git cleanup and Bazel reclaim).
 
 Pure module: imports nothing from the package. ``detectors`` uses the read-only git inspection helpers
 below and ``available()``; the server calls ``run()``.
 
 Safety principles:
-- exactly three actions, selected by id; every check is redone in ``run()`` (descriptors are advisory);
-- the target must be a real (non-symlink) git directory strictly inside an allowed root;
+- a fixed allow-list of actions, selected by id; every check is redone in ``run()`` (descriptors are
+  advisory), and ``dry_run=True`` / ``preview()`` runs every check and measurement but deletes nothing;
+- the target must be a real (non-symlink) git directory, Bazel output base, install base or repository
+  cache, strictly inside an allowed root;
+- Bazel targets are refused while a server or client holds them, symlinks are never followed while
+  deleting, and only unshared bytes (``st_nlink <= 1``) are counted as freed;
 - subprocesses use argv lists (never a shell), a sanitised environment and timeouts;
 - every attempt is appended as one JSON line to ``ACTIONS_LOG``.
 """
@@ -23,7 +27,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 ACTIONS_LOG = os.path.expanduser("~/.librarylens/actions.log")
 
-ACTION_IDS = ("git_delete_temp_packs", "git_worktree_prune", "git_gc")
+GIT_ACTION_IDS = ("git_delete_temp_packs", "git_worktree_prune", "git_gc")
+BAZEL_ACTION_IDS = ("bazel_delete_output_base", "bazel_delete_install_base",
+                    "bazel_prune_repo_cache", "bazel_prune_repo_contents")
+ACTION_IDS = GIT_ACTION_IDS + BAZEL_ACTION_IDS
 
 TEMP_MIN_AGE_S = 10 * 60          # temp pack files younger than this may still be written
 LOCK_FRESH_S = 10 * 60            # a *.lock newer than this means a git command is probably running
@@ -34,6 +41,11 @@ PRUNE_TIMEOUT_S = 120
 LSOF_TIMEOUT_S = 10
 PS_TIMEOUT_S = 5
 LSOF_CHUNK = 200
+DRY_RUN_BUDGET_S = 20             # a preview measures at most this long, then extrapolates
+MIN_CACHE_SAMPLE = 20             # entries cache_stats measures even when its deadline has passed
+BAZEL_MIN_AGE_S = 86400           # never delete Bazel state used in the last 24 h
+BAZEL_STALE_DAYS = 30             # output/install bases unused this long may be deleted
+BAZEL_CACHE_MAX_AGE_DAYS = 60     # repository cache entries older than this may be pruned
 
 # Strict names of files git writes into objects/pack while receiving/writing a pack. They are only
 # renamed to pack-<sha>.* once complete, so leftovers are never referenced by the repository.
@@ -546,6 +558,518 @@ def repo_activity(git_dir: str, procs: Optional[List[dict]] = None, check_lsof: 
 
 
 # --------------------------------------------------------------------------------------------------
+# Bazel: read-only inspection (shared with detectors)
+# --------------------------------------------------------------------------------------------------
+
+BAZEL_MARKER = "DO_NOT_BUILD_HERE"
+BAZEL_MD5_RE = re.compile(r"^[0-9a-f]{32}\Z")
+BAZEL_HEX_RE = re.compile(r"^[0-9a-f]{8,}\Z")
+_BAZEL_WS_RE = re.compile(r"^WORKSPACE:[ \t]*(.+)$", re.M)
+_BAZEL_OPT_RE = re.compile(r"--(output_base|install_base|output_user_root|workspace_directory)=(\S+)")
+_BAZEL_LOCK_PID_RE = re.compile(r"^pid=(\d+)", re.M)
+
+
+def _real_dir(path: str) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _real_file(path: str) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def path_out_of_reach(path: str) -> bool:
+    """Public name of the "missing, but maybe only unmounted/unreadable" check."""
+    return _out_of_reach(path)
+
+
+def is_output_base(path: str) -> bool:
+    """A Bazel output base: a real directory holding the ``DO_NOT_BUILD_HERE`` marker file."""
+    return _real_dir(path) and _real_file(os.path.join(path, BAZEL_MARKER))
+
+
+def _first_line(path: str, limit: int = 4096) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return ""
+
+
+def output_base_workspace(path: str) -> Optional[str]:
+    """Workspace of an output base: ``DO_NOT_BUILD_HERE``, else the README's ``WORKSPACE:`` line."""
+    text = _first_line(os.path.join(path, BAZEL_MARKER))
+    ws = (text.splitlines() or [""])[0].strip()
+    if not ws:
+        m = _BAZEL_WS_RE.search(_first_line(os.path.join(path, "README")))
+        ws = m.group(1).strip() if m else ""
+    return os.path.normpath(ws) if ws.startswith("/") else None
+
+
+def bazel_servers(timeout: float = PS_TIMEOUT_S) -> Optional[List[dict]]:
+    """Running Bazel servers/clients: ``[{"pid","output_base","install_base","workspace","cmd"}]``.
+
+    ``None`` if ``ps`` failed — callers must then assume a server may be running. Bazel server JVMs
+    carry ``--output_base=`` / ``--install_base=`` on their command line (there is no pid file in
+    current Bazel versions), so this is the authoritative check.
+    """
+    rc, out, _ = _run(["ps", "-axo", "pid=,command="], timeout)
+    if rc != 0:
+        return None
+    me = os.getpid()
+    procs: List[dict] = []
+    for line in out.splitlines():
+        line = line.strip()
+        pid_s, _, cmd = line.partition(" ")
+        if not pid_s.isdigit():
+            continue
+        pid = int(pid_s)
+        if pid == me:
+            continue
+        opts = {}
+        for m in _BAZEL_OPT_RE.finditer(cmd):
+            opts.setdefault(m.group(1), m.group(2).rstrip(","))
+        if not (opts.get("output_base") or opts.get("install_base")):
+            continue
+        procs.append({
+            "pid": pid,
+            "output_base": os.path.normpath(opts["output_base"]) if opts.get("output_base") else None,
+            "install_base": os.path.normpath(opts["install_base"]) if opts.get("install_base") else None,
+            "output_user_root": (os.path.normpath(opts["output_user_root"])
+                                 if opts.get("output_user_root") else None),
+            "workspace": (os.path.normpath(opts["workspace_directory"])
+                          if opts.get("workspace_directory") else None),
+            "cmd": cmd[:300]})
+    return procs
+
+
+def lock_holder(output_base: str, now: Optional[float] = None) -> Optional[int]:
+    """PID from a fresh ``<output_base>/lock`` whose process is still alive, else None.
+
+    The lock file survives a crash, so a stale one (older than ``BAZEL_MIN_AGE_S``) is ignored;
+    a fresh one whose pid is alive means a Bazel client/server is holding the base right now.
+    """
+    now = time.time() if now is None else now
+    p = os.path.join(output_base, "lock")
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or now - st.st_mtime > BAZEL_MIN_AGE_S:
+            return None
+    except OSError:
+        return None
+    m = _BAZEL_LOCK_PID_RE.search(_first_line(p, 512))
+    if not m:
+        return None
+    pid = int(m.group(1))
+    return pid if pid != os.getpid() and _pid_alive(pid) else None
+
+
+def _newest_mtime(paths: List[str]) -> Optional[float]:
+    newest = None
+    for p in paths:
+        try:
+            m = os.lstat(p).st_mtime
+        except OSError:
+            continue
+        if newest is None or m > newest:
+            newest = m
+    return newest
+
+
+def output_base_last_used(path: str) -> Optional[float]:
+    """Newest sign of activity in an output base (its own mtime, lock, server dir, last command)."""
+    return _newest_mtime([path] + [os.path.join(path, n) for n in
+                                   ("lock", "server", "command.profile.gz", "command.log", "action_cache")])
+
+
+def output_base_info(path: str, servers: Optional[List[dict]] = None,
+                     stale_days: int = None, now: Optional[float] = None) -> dict:
+    """Everything known about one output base, without measuring its size (see CONTRACT BazelBase)."""
+    now = time.time() if now is None else now
+    stale_days = BAZEL_STALE_DAYS if stale_days is None else stale_days
+    path = os.path.normpath(path)
+    ws = output_base_workspace(path)
+    install = None
+    link = os.path.join(path, "install")
+    try:
+        if stat.S_ISLNK(os.lstat(link).st_mode):
+            install = os.path.normpath(os.path.join(path, os.readlink(link)))
+    except OSError:
+        pass
+    server_pid = None
+    unknown_servers = servers is None
+    for p in servers or ():
+        if p.get("output_base") == path:
+            server_pid = p["pid"]
+            break
+    client_pid = lock_holder(path, now)
+    last = output_base_last_used(path)
+    age_days = int((now - last) / 86400.0) if last else None
+    if ws is None:
+        ws_state = "unknown"
+    elif os.path.isdir(ws):
+        ws_state = "exists"
+    elif _out_of_reach(ws):
+        ws_state = "out_of_reach"
+    else:
+        ws_state = "missing"
+    if server_pid or client_pid or unknown_servers:
+        state = "running"
+    elif ws_state == "out_of_reach" or ws_state == "unknown":
+        state = "unreachable"
+    elif ws_state == "missing":
+        state = "dead"
+    elif last is not None and now - last > stale_days * 86400.0:
+        state = "stale"
+    else:
+        state = "active"
+    return {"path": path, "workspace": ws, "workspace_state": ws_state, "state": state,
+            "server_pid": server_pid, "client_pid": client_pid, "install_base": install,
+            "last_used": last, "age_days": age_days, "servers_unknown": unknown_servers}
+
+
+def install_base_info(path: str, servers: Optional[List[dict]] = None, used_by: Optional[List[str]] = None,
+                      now: Optional[float] = None) -> dict:
+    """State of one ``install/<md5>`` directory."""
+    now = time.time() if now is None else now
+    path = os.path.normpath(path)
+    server_pid = None
+    for p in servers or ():
+        if p.get("install_base") == path:
+            server_pid = p["pid"]
+            break
+    last = _newest_mtime([path, path + ".lock"])
+    return {"path": path, "server_pid": server_pid, "used_by": list(used_by or []),
+            "in_use": bool(server_pid) or bool(used_by) or servers is None,
+            "servers_unknown": servers is None,
+            "last_used": last, "age_days": int((now - last) / 86400.0) if last else None}
+
+
+def _hex_entries(path: str, min_len: int = 8) -> List[str]:
+    """Hash-named child directories of a cache directory (ignores gc_lock, tmp, ...)."""
+    out = []
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                if len(e.name) >= min_len and BAZEL_HEX_RE.match(e.name):
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            out.append(e.path)
+                    except OSError:
+                        pass
+    except OSError:
+        return []
+    return out
+
+
+def cache_entries(path: str, kind: str) -> List[str]:
+    """Cache entry directories: ``content_addressable/<algo>/<hash>`` or ``contents/<hash>``."""
+    if kind == "downloads":
+        out = []
+        try:
+            with os.scandir(path) as it:
+                algos = [e.path for e in it if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            return []
+        for a in sorted(algos):
+            out.extend(_hex_entries(a))
+        return out
+    return _hex_entries(path, min_len=16)
+
+
+def measure_tree(path: str, limit: int = 20000, deadline: Optional[float] = None) -> dict:
+    """``{"size","unshared","files","newest","truncated"}`` of a tree; symlinks are never followed.
+
+    ``size`` is every allocated block, ``unshared`` only files with ``st_nlink <= 1`` — deleting a
+    hard-linked file (repo cache content shared with an output base's ``external/``) frees nothing,
+    so ``unshared`` is what a deletion really gives back. ``truncated``: the file limit or the
+    deadline was hit, so the numbers are a lower bound.
+    """
+    size = unshared = files = 0
+    newest = None
+    truncated = False
+    stack = [path]
+    try:
+        newest = os.lstat(path).st_mtime
+    except OSError:
+        return {"size": 0, "unshared": 0, "files": 0, "newest": None, "truncated": False}
+    while stack:
+        if files > limit or (deadline is not None and time.time() > deadline):
+            truncated = True
+            break
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(e.path)
+                        continue
+                    files += 1
+                    size += _alloc(st)
+                    if st.st_nlink <= 1:
+                        unshared += _alloc(st)
+                    if newest is None or st.st_mtime > newest:
+                        newest = st.st_mtime
+        except OSError:
+            continue
+    return {"size": size, "unshared": unshared, "files": files, "newest": newest,
+            "truncated": truncated}
+
+
+def cache_stats(path: str, kind: str, max_age_days: int = None, now: Optional[float] = None,
+                sample: int = 1200, deadline: Optional[float] = None) -> Optional[dict]:
+    """Size/age statistics of a repository cache directory.
+
+    ``kind`` is ``"downloads"`` (``content_addressable``) or ``"contents"``. Entry ages are exact
+    (one ``lstat`` each) and so is ``old_size`` — the bytes a prune would really free — because every
+    entry past the cutoff is measured; only the display total ``size`` is extrapolated from a sample
+    of the entries that stay, which is why it carries ``estimated``. Entry sizes are heavy-tailed, so
+    a sampled total can be several times off; never derive a deletion promise from it. Returns None
+    if the directory is not there; a ``deadline`` degrades the exact pass to an estimate instead of
+    overrunning (``old_estimated``).
+    """
+    now = time.time() if now is None else now
+    if not _real_dir(path):
+        return None
+    max_age_days = BAZEL_CACHE_MAX_AGE_DAYS if max_age_days is None else max_age_days
+    cutoff = now - max_age_days * 86400.0
+    entries = cache_entries(path, kind)
+    old: List[str] = []
+    young: List[str] = []
+    oldest = newest = None
+    for e in entries:
+        try:
+            mt = os.lstat(e).st_mtime
+        except OSError:
+            continue
+        oldest = mt if oldest is None or mt < oldest else oldest
+        newest = mt if newest is None or mt > newest else newest
+        (old if mt < cutoff else young).append(e)
+
+    old_size = old_total = 0
+    measured = 0
+    for e in old:                      # exact: this is what the prune action promises to free
+        # past the deadline we stop, but never before a few entries have been measured: with no
+        # sample at all there is nothing to scale from and the action would promise "frees 0 B"
+        if deadline is not None and time.time() > deadline and measured >= MIN_CACHE_SAMPLE:
+            break
+        m = measure_tree(e, 5000)
+        old_size += m["unshared"]
+        old_total += m["size"]
+        measured += 1
+    old_estimated = measured < len(old)
+    if old_estimated and measured:
+        scale = len(old) / float(measured)
+        old_size, old_total = int(old_size * scale), int(old_total * scale)
+
+    chosen = young
+    if len(young) > sample:
+        step = len(young) / float(sample)
+        chosen = [young[int(i * step)] for i in range(sample)]
+    young_total = young_free = 0
+    sampled = 0
+    for e in chosen:                   # cosmetic total only: give up on it when time runs out
+        if deadline is not None and time.time() > deadline and sampled >= MIN_CACHE_SAMPLE:
+            break
+        m = measure_tree(e, 5000)
+        young_total += m["size"]
+        young_free += m["unshared"]
+        sampled += 1
+    chosen = chosen[:sampled]
+    yscale = (len(young) / float(len(chosen))) if chosen and len(young) > len(chosen) else 1.0
+    return {"path": path, "kind": kind, "entries": len(entries),
+            "size": int(old_total + young_total * yscale),
+            "freeable": int(old_size + young_free * yscale),
+            "old_entries": len(old), "old_size": old_size, "old_estimated": old_estimated,
+            "max_age_days": max_age_days, "oldest": oldest, "newest": newest,
+            "sampled": len(chosen), "estimated": yscale != 1.0 or old_estimated}
+
+
+def is_disk_cache(path: str) -> bool:
+    """A ``--disk_cache`` directory: holds ``ac/`` and ``cas/``."""
+    return all(_real_dir(os.path.join(path, n)) for n in ("ac", "cas"))
+
+
+# --------------------------------------------------------------------------------------------------
+# Bazel: validation
+# --------------------------------------------------------------------------------------------------
+
+def _validated_path(path: str, allowed_roots: List[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Common path checks: absolute, existing, not a symlink, strictly inside an allowed root."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path) or "\x00" in path:
+        return None, "path must be an absolute path"
+    path = os.path.normpath(path)
+    roots = [os.path.realpath(r) for r in allowed_roots or []
+             if isinstance(r, str) and r and os.path.isabs(r) and "\x00" not in r]
+    if not roots:
+        return None, "no allowed roots"
+    if not os.path.lexists(path):
+        return None, "path does not exist"
+    if os.path.islink(path):
+        return None, "refusing to follow a symlink"
+    real = os.path.realpath(path)
+    if not any(_strictly_within(real, r) for r in roots):
+        return None, "path is outside the scanned locations"
+    if not _real_dir(path):
+        return None, "not a directory"
+    return path, None
+
+
+def validate_output_base(path: str, allowed_roots: List[str]) -> Tuple[Optional[str], Optional[str]]:
+    """A deletable Bazel output base: marker file present, parent looks like an output_user_root."""
+    path, err = _validated_path(path, allowed_roots)
+    if err:
+        return None, err
+    if not is_output_base(path):
+        return None, "not a Bazel output base (no %s file)" % BAZEL_MARKER
+    parent = os.path.dirname(path)
+    siblings_ok = _real_dir(os.path.join(parent, "install")) or _real_dir(os.path.join(parent, "cache"))
+    if not siblings_ok:
+        for other in _hex_entries(parent, min_len=16) or []:
+            if other != path and is_output_base(other):
+                siblings_ok = True
+                break
+    if not siblings_ok and not BAZEL_MD5_RE.match(os.path.basename(path)):
+        return None, "this does not look like an output base inside a Bazel output_user_root"
+    return path, None
+
+
+def validate_install_base(path: str, allowed_roots: List[str]) -> Tuple[Optional[str], Optional[str]]:
+    path, err = _validated_path(path, allowed_roots)
+    if err:
+        return None, err
+    if os.path.basename(os.path.dirname(path)) != "install" or not BAZEL_MD5_RE.match(os.path.basename(path)):
+        return None, "not a Bazel install base (expected install/<md5>)"
+    if not _real_file(os.path.join(path, "build-label.txt")) and not _real_dir(os.path.join(path, "embedded_tools")):
+        return None, "not a Bazel install base (no embedded_tools/build-label.txt)"
+    return path, None
+
+
+def validate_repo_cache(path: str, allowed_roots: List[str], sub: str) -> Tuple[Optional[str], Optional[str]]:
+    """Accepts the repo cache dir (``cache/repos/v1``) or the subdirectory itself; returns the subdir."""
+    path, err = _validated_path(path, allowed_roots)
+    if err:
+        return None, err
+    cand = path if os.path.basename(path) == sub else os.path.join(path, sub)
+    if os.path.islink(cand):
+        return None, "refusing to follow a symlink"
+    if not _real_dir(cand):
+        return None, "no %s directory here" % sub
+    if "repos" not in cand.split(os.sep) and "cache" not in cand.split(os.sep):
+        return None, "this does not look like a Bazel repository cache"
+    return cand, None
+
+
+# --------------------------------------------------------------------------------------------------
+# Bazel: deletion helpers
+# --------------------------------------------------------------------------------------------------
+
+class _Stop(Exception):
+    """Raised inside a deletion when a Bazel server appeared or the budget ran out."""
+
+
+def _delete_tree(path: str, dry_run: bool, on_output=None, stop_check=None,
+                 budget_s: Optional[float] = None, what: str = "") -> dict:
+    """Delete a directory tree without ever following a symlink.
+
+    Files are unlinked while walking, directories removed bottom-up. Freed bytes count allocated
+    blocks of files with ``st_nlink <= 1`` only (Bazel hard-links cache content into output bases,
+    and those bytes are not freed by removing one of the links). ``stop_check()`` is polled every
+    ~2 s and must return a reason string to abort. With ``dry_run`` nothing is removed.
+    """
+    res = {"freed": 0, "files": 0, "dirs": 0, "errors": [], "stopped": None, "partial": False}
+    deadline = (time.time() + budget_s) if budget_s else None
+    next_poll = time.time() + 2.0
+    dirs: List[str] = []
+    stack = [path]
+    try:
+        while stack:
+            d = stack.pop()
+            dirs.append(d)
+            try:
+                it = os.scandir(d)
+            except OSError as e:
+                res["errors"].append("%s: %s" % (d, e))
+                continue
+            with it:
+                for e in it:
+                    now = time.time()
+                    if now >= next_poll:
+                        next_poll = now + 2.0
+                        if deadline and now > deadline:
+                            res["partial"] = True
+                            raise _Stop("time budget exceeded")
+                        reason = stop_check() if stop_check else None
+                        if reason:
+                            raise _Stop(reason)
+                        _emit(on_output, "%s %s: %s in %s files"
+                              % ("would delete" if dry_run else "deleted", what or os.path.basename(path),
+                                 human(res["freed"]), res["files"]))
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError as err:
+                        res["errors"].append("%s: %s" % (e.path, err))
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(e.path)
+                        continue
+                    res["files"] += 1
+                    if st.st_nlink <= 1:
+                        res["freed"] += _alloc(st)
+                    if not dry_run:
+                        try:
+                            os.unlink(e.path)
+                        except OSError as err:
+                            res["errors"].append("%s: %s" % (e.path, err))
+    except _Stop as s:
+        res["stopped"] = str(s)
+    if not dry_run:
+        for d in reversed(dirs):
+            try:
+                os.rmdir(d)
+                res["dirs"] += 1
+            except OSError as err:
+                if res["stopped"] is None and len(res["errors"]) < 50:
+                    res["errors"].append("%s: %s" % (d, err))
+    else:
+        res["dirs"] = len(dirs)
+    return res
+
+
+def _bazel_stop_check(output_base: Optional[str]):
+    """A callable that reports a reason when a Bazel process grabs the target while we delete."""
+    if not output_base:
+        return None
+
+    def check() -> Optional[str]:
+        pid = lock_holder(output_base)
+        if pid:
+            return "a Bazel client/server (pid %d) started using this output base" % pid
+        return None
+
+    return check
+
+
+def _running_bazel_reason(info: dict, what: str = "output base") -> Optional[str]:
+    if info.get("servers_unknown"):
+        return "could not list processes, so a running Bazel server cannot be ruled out"
+    if info.get("server_pid"):
+        return "a Bazel server (pid %d) is using this %s; run `bazel shutdown` first" % (
+            info["server_pid"], what)
+    if info.get("client_pid"):
+        return "a Bazel command (pid %d) is using this %s right now" % (info["client_pid"], what)
+    return None
+
+# --------------------------------------------------------------------------------------------------
 # descriptors
 # --------------------------------------------------------------------------------------------------
 
@@ -575,8 +1099,13 @@ def _gc_space_reason(need: int, free: Optional[int], details: dict) -> Optional[
 
 
 def available(node: dict) -> List[dict]:
-    """Action descriptors for a node (``git_dir`` kind with git details), else []."""
-    if not node or node.get("kind") != "git_dir":
+    """Action descriptors for a node: git cleanup for ``git_dir``, reclaim for the Bazel kinds."""
+    if not node:
+        return []
+    kind = node.get("kind") or ""
+    if kind.startswith("bazel_"):
+        return bazel_actions(node)
+    if kind != "git_dir":
         return []
     d = node.get("details") or {}
     path = d.get("git_dir") or node.get("path")
@@ -637,6 +1166,287 @@ def available(node: dict) -> List[dict]:
         })
     return acts
 
+
+# --------------------------------------------------------------------------------------------------
+# Bazel: descriptors
+# --------------------------------------------------------------------------------------------------
+
+def _ws_name(info: dict) -> str:
+    return workspace_label(info.get("workspace"))
+
+
+def _age_clause(info: dict) -> str:
+    d = info.get("age_days")
+    if not d:
+        return "last used today"
+    return "last used yesterday" if d == 1 else "last used %d days ago" % d
+
+
+def workspace_label(path: Optional[str]) -> str:
+    """Short, still distinguishing name of a workspace: the last two path components."""
+    if not path:
+        return "an unknown workspace"
+    parts = [p for p in path.rstrip("/").split("/") if p]
+    return "/".join(parts[-2:]) if len(parts) > 1 else (parts[0] if parts else path)
+
+
+def bazel_actions(node: dict) -> List[dict]:
+    """Action descriptors for the Bazel kinds (see CONTRACT "Bazel actions")."""
+    kind = node.get("kind")
+    d = node.get("details") or {}
+    path = node.get("path") or d.get("path")
+    if not path:
+        return []
+    if kind == "bazel_output_base":
+        return _output_base_action(path, d, node)
+    if kind == "bazel_install_base":
+        return _install_base_action(path, d, node)
+    if kind == "bazel_repo_cache":
+        return _repo_cache_actions(path, d)
+    return []
+
+
+def _output_base_action(path: str, d: dict, node: dict) -> List[dict]:
+    state = d.get("state")
+    if state == "active":
+        return []        # workspace exists and the base is in use: nothing to offer
+    size = int(d.get("size") or node.get("size") or 0)
+    ws = d.get("workspace") or "?"
+    name = _ws_name(d)
+    blocked = _running_bazel_reason(d)
+    if not blocked:
+        if state == "unreachable":
+            blocked = ("the workspace %s cannot be checked right now (unmounted drive, share or "
+                       "unreadable location) — connect it first" % ws)
+        elif (d.get("age_days") or 0) < 1:
+            blocked = "this output base was used less than 24 hours ago"
+    if state == "dead":
+        label = "Delete output base of deleted workspace %s" % name
+        why = "its workspace %s no longer exists" % ws
+    elif state == "stale":
+        label = "Delete output base %s (unused for %s days)" % (name, d.get("age_days"))
+        why = "it belongs to %s, %s" % (ws, _age_clause(d))
+    else:
+        label = "Delete output base %s" % name
+        why = "it belongs to %s" % ws
+    return [{
+        "id": "bazel_delete_output_base", "path": path, "label": label,
+        "frees": size, "frees_estimated": bool(d.get("size_estimated")),
+        "safety": "safe", "blocked": blocked, "background": True,
+        "confirm": ("Permanently delete the Bazel output base %s (%s)? Bazel keeps one output base per "
+                    "workspace path; %s. Bazel recreates it on the next build in that workspace (the "
+                    "first build after that is a full one). Symlinks inside it (install, execroot) are "
+                    "removed as links, never followed. This cannot be undone."
+                    % (path, human(size), why)),
+    }]
+
+
+def _install_base_action(path: str, d: dict, node: dict) -> List[dict]:
+    size = int(d.get("size") or node.get("size") or 0)
+    used_by = d.get("used_by") or []
+    blocked = None
+    if d.get("servers_unknown"):
+        blocked = "could not list processes, so a running Bazel server cannot be ruled out"
+    elif d.get("server_pid"):
+        blocked = "a Bazel server (pid %d) is running this version" % d["server_pid"]
+    elif used_by:
+        blocked = ("%d output base%s still use%s this Bazel version (%s)"
+                   % (len(used_by), "" if len(used_by) == 1 else "s", "s" if len(used_by) == 1 else "",
+                      ", ".join(os.path.basename(u) for u in used_by[:3])))
+    elif (d.get("age_days") or 0) < 1:
+        blocked = "this install base was used less than 24 hours ago"
+    return [{
+        "id": "bazel_delete_install_base", "path": path,
+        "label": "Delete unused Bazel install base %s" % os.path.basename(path)[:8],
+        "frees": size, "frees_estimated": bool(d.get("size_estimated")),
+        "safety": "safe", "blocked": blocked, "background": True,
+        "confirm": ("Permanently delete the unpacked Bazel release in %s (%s)? No output base and no "
+                    "running server uses it. If that Bazel version is needed again, the client unpacks "
+                    "it from its own archive." % (path, human(size))),
+    }]
+
+
+def _repo_cache_actions(path: str, d: dict) -> List[dict]:
+    acts = []
+    specs = (("downloads", "bazel_prune_repo_cache", "download cache",
+              "Downloaded archives Bazel never garbage-collects; whatever a build still needs is "
+              "downloaded again."),
+             ("contents", "bazel_prune_repo_contents", "repo contents cache",
+              "Bazel normally trims this cache itself (--repo_contents_cache_gc_max_age, 14 days by "
+              "default); entries shared with a live output base are hard links, so deleting them here "
+              "frees only the unshared bytes and breaks nothing."))
+    for key, aid, what, note in specs:
+        st = d.get(key)
+        if not isinstance(st, dict) or not st.get("path"):
+            continue
+        age = int(st.get("max_age_days") or BAZEL_CACHE_MAX_AGE_DAYS)
+        old_entries = int(st.get("old_entries") or 0)
+        frees = int(st.get("old_size") or 0)
+        blocked = None
+        if old_entries <= 0:
+            blocked = "nothing in this cache is older than %d days" % age
+        acts.append({
+            "id": aid, "path": st["path"],
+            "label": "Prune %s: %d entr%s older than %d days"
+                     % (what, old_entries, "y" if old_entries == 1 else "ies", age),
+            "frees": frees, "frees_estimated": bool(st.get("old_estimated")),
+            "safety": "safe", "blocked": blocked, "background": True,
+            "confirm": ("Permanently delete %d entr%s older than %d days from the Bazel %s in %s "
+                        "(frees about %s)? %s"
+                        % (old_entries, "y" if old_entries == 1 else "ies", age, what, st["path"],
+                           human(frees), note)),
+        })
+    return acts
+
+
+# --------------------------------------------------------------------------------------------------
+# Bazel: runners
+# --------------------------------------------------------------------------------------------------
+
+def _install_users(install_base: str) -> List[str]:
+    """Output bases whose ``install`` symlink points at this install base."""
+    root = os.path.dirname(os.path.dirname(install_base))
+    users = []
+    for b in _hex_entries(root, min_len=16):
+        if not is_output_base(b):
+            continue
+        link = os.path.join(b, "install")
+        try:
+            if stat.S_ISLNK(os.lstat(link).st_mode) and \
+                    os.path.normpath(os.path.join(b, os.readlink(link))) == install_base:
+                users.append(b)
+        except OSError:
+            continue
+    return users
+
+
+def _delete_result(res: dict, what: str, extra: dict, dry_run: bool) -> dict:
+    details = dict(extra, files=res["files"], dirs=res["dirs"], errors=res["errors"][:20],
+                   error_count=len(res["errors"]))
+    if dry_run:
+        details["dry_run"] = True
+        details["would_delete"] = [what]
+        if res.get("partial"):
+            details["estimated"] = True
+    if res.get("stopped"):
+        details["stopped"] = res["stopped"]
+        return _result(False, "stopped after freeing %s: %s" % (human(res["freed"]), res["stopped"]),
+                       res["freed"], details)
+    if res["errors"] and not dry_run:
+        return _result(False, "could not delete everything (%d errors, first: %s)"
+                       % (len(res["errors"]), res["errors"][0]), res["freed"], details)
+    return _result(True, None, res["freed"], details)
+
+
+def _delete_output_base(path: str, on_output=None, dry_run: bool = False,
+                        max_age_days: Optional[int] = None) -> dict:
+    now = time.time()
+    servers = bazel_servers()
+    info = output_base_info(path, servers, now=now)
+    reason = _running_bazel_reason(info)
+    if reason:
+        return _result(False, reason)
+    if info["state"] == "unreachable":
+        return _result(False, "the workspace of this output base cannot be checked right now "
+                              "(unmounted drive, share or unreadable location)")
+    if info["last_used"] and now - info["last_used"] < BAZEL_MIN_AGE_S:
+        return _result(False, "this output base was used less than 24 hours ago")
+    if info["state"] == "active":
+        return _result(False, "workspace %s still exists and this output base was %s — refusing to "
+                              "delete an output base in use" % (info["workspace"], _age_clause(info)))
+    _emit(on_output, "%s output base %s (workspace %s, %s)"
+          % ("would delete" if dry_run else "deleting", path, info["workspace"], info["state"]))
+    res = _delete_tree(path, dry_run, on_output, stop_check=_bazel_stop_check(path),
+                       budget_s=DRY_RUN_BUDGET_S if dry_run else None, what="output base")
+    out = _delete_result(res, path, {"workspace": info["workspace"], "state": info["state"],
+                                     "last_used": info["last_used"]}, dry_run)
+    if out["ok"]:
+        _emit(on_output, "%s %s" % ("would free" if dry_run else "freed", human(out["freed"])))
+    return out
+
+
+def _delete_install_base(path: str, on_output=None, dry_run: bool = False,
+                         max_age_days: Optional[int] = None) -> dict:
+    now = time.time()
+    servers = bazel_servers()
+    users = _install_users(path)
+    info = install_base_info(path, servers, users, now=now)
+    if info["servers_unknown"]:
+        return _result(False, "could not list processes, so a running Bazel server cannot be ruled out")
+    if info["server_pid"]:
+        return _result(False, "a Bazel server (pid %d) is running this version" % info["server_pid"])
+    if users:
+        return _result(False, "%d output base(s) still use this Bazel version: %s"
+                       % (len(users), ", ".join(users[:3])))
+    if info["last_used"] and now - info["last_used"] < BAZEL_MIN_AGE_S:
+        return _result(False, "this install base was used less than 24 hours ago")
+    _emit(on_output, "%s install base %s" % ("would delete" if dry_run else "deleting", path))
+    res = _delete_tree(path, dry_run, on_output, budget_s=DRY_RUN_BUDGET_S if dry_run else None,
+                       what="install base")
+    return _delete_result(res, path, {"last_used": info["last_used"]}, dry_run)
+
+
+def _prune_cache_dir(path: str, kind: str, on_output, dry_run: bool,
+                     max_age_days: Optional[int]) -> dict:
+    now = time.time()
+    age = BAZEL_CACHE_MAX_AGE_DAYS if max_age_days is None else max(7, int(max_age_days))
+    cutoff = now - age * 86400.0
+    entries = cache_entries(path, kind)
+    old = []
+    for e in entries:
+        try:
+            mt = os.lstat(e).st_mtime
+        except OSError:
+            continue
+        if mt < cutoff:
+            old.append((e, mt))
+    old.sort(key=lambda x: x[1])
+    _emit(on_output, "%s %d of %d entries older than %d days in %s"
+          % ("would delete" if dry_run else "deleting", len(old), len(entries), age, path))
+    freed = files = done = 0
+    errors: List[str] = []
+    deadline = time.time() + DRY_RUN_BUDGET_S if dry_run else None
+    stopped = None
+    last_emit = time.time()
+    for e, _mt in old:
+        if deadline and time.time() > deadline:
+            stopped = "time budget exceeded"
+            break
+        res = _delete_tree(e, dry_run, None, what="entry")
+        freed += res["freed"]
+        files += res["files"]
+        errors.extend(res["errors"][:5])
+        done += 1
+        if time.time() - last_emit >= 1.0:
+            last_emit = time.time()
+            _emit(on_output, "%s %d/%d entries, %s"
+                  % ("measured" if dry_run else "deleted", done, len(old), human(freed)))
+    details = {"path": path, "kind": kind, "max_age_days": age, "entries": len(entries),
+               "old_entries": len(old), "deleted_entries": done, "files": files,
+               "errors": errors[:20], "error_count": len(errors)}
+    if dry_run:
+        details["dry_run"] = True
+        if stopped and done:
+            freed = int(freed * len(old) / float(done))   # sampled: scale to all old entries
+            details["estimated"] = True
+            details["measured_entries"] = done
+    elif stopped:
+        details["stopped"] = stopped
+    _emit(on_output, "%s %s in %d entries" % ("would free" if dry_run else "freed", human(freed), done))
+    if errors and not dry_run:
+        return _result(False, "could not delete everything (%d errors, first: %s)"
+                       % (len(errors), errors[0]), freed, details)
+    return _result(True, None, freed, details)
+
+
+def _prune_repo_cache(path: str, on_output=None, dry_run: bool = False,
+                      max_age_days: Optional[int] = None) -> dict:
+    return _prune_cache_dir(path, "downloads", on_output, dry_run, max_age_days)
+
+
+def _prune_repo_contents(path: str, on_output=None, dry_run: bool = False,
+                         max_age_days: Optional[int] = None) -> dict:
+    return _prune_cache_dir(path, "contents", on_output, dry_run, max_age_days)
 
 # --------------------------------------------------------------------------------------------------
 # run
@@ -700,25 +1510,63 @@ def _result(ok: bool, error: Optional[str] = None, freed: int = 0, details: Opti
     return {"ok": ok, "error": error, "freed": int(freed or 0), "details": details or {}}
 
 
+def validate_target(action_id: str, path: str, allowed_roots: List[str]) -> Tuple[Optional[str], Optional[str]]:
+    """(target path, error) for one action id: the git dir, output base, install base or cache dir."""
+    if action_id in GIT_ACTION_IDS:
+        return validate_git_dir(path, allowed_roots)
+    if action_id == "bazel_delete_output_base":
+        return validate_output_base(path, allowed_roots)
+    if action_id == "bazel_delete_install_base":
+        return validate_install_base(path, allowed_roots)
+    if action_id == "bazel_prune_repo_cache":
+        return validate_repo_cache(path, allowed_roots, "content_addressable")
+    if action_id == "bazel_prune_repo_contents":
+        return validate_repo_cache(path, allowed_roots, "contents")
+    return None, "unknown action"
+
+
+_RUNNERS = {"git_delete_temp_packs": lambda t, o, d, a: _delete_temp_packs(t, o, d),
+            "git_worktree_prune": lambda t, o, d, a: _worktree_prune(t, o, d),
+            "git_gc": lambda t, o, d, a: _gc(t, o, d),
+            "bazel_delete_output_base": _delete_output_base,
+            "bazel_delete_install_base": _delete_install_base,
+            "bazel_prune_repo_cache": _prune_repo_cache,
+            "bazel_prune_repo_contents": _prune_repo_contents}
+
+
+def preview(action_id: str, path: str, allowed_roots: List[str],
+            on_output: Optional[Callable[[str], None]] = None,
+            max_age_days: Optional[int] = None) -> dict:
+    """Dry run: every check and measurement of ``run()``, but nothing is deleted or started."""
+    return run(action_id, path, allowed_roots, on_output, dry_run=True, max_age_days=max_age_days)
+
+
 def run(action_id: str, path: str, allowed_roots: List[str],
-        on_output: Optional[Callable[[str], None]] = None) -> dict:
-    """Run one allow-listed action. Returns {"ok","error","freed","details"}. Never raises."""
+        on_output: Optional[Callable[[str], None]] = None, dry_run: bool = False,
+        max_age_days: Optional[int] = None) -> dict:
+    """Run one allow-listed action. Returns {"ok","error","freed","details"}. Never raises.
+
+    With ``dry_run`` the action validates and measures but changes nothing; ``freed`` is then what it
+    would free. ``max_age_days`` overrides the age cutoff of the repository-cache prune actions.
+    """
     t0 = time.time()
     entry = {"action": action_id, "path": path}
+    if dry_run:
+        entry["dry_run"] = True
     try:
         if action_id not in ACTION_IDS:
             res = _result(False, "unknown action")
         else:
-            git_dir, err = validate_git_dir(path, allowed_roots)
+            target, err = validate_target(action_id, path, allowed_roots)
             if err:
                 res = _result(False, err)
             else:
-                entry["git_dir"] = git_dir
-                fn = {"git_delete_temp_packs": _delete_temp_packs, "git_worktree_prune": _worktree_prune,
-                      "git_gc": _gc}[action_id]
-                if action_id == "git_gc":
+                entry["target"] = target
+                if action_id in GIT_ACTION_IDS:
+                    entry["git_dir"] = target
+                if action_id == "git_gc" and not dry_run:
                     _log(dict(entry, phase="start"))
-                res = fn(git_dir, on_output)
+                res = _RUNNERS[action_id](target, on_output, dry_run, max_age_days)
     except Exception as e:  # never let an action crash the server thread
         res = _result(False, "internal error: %s" % e)
     log = dict(entry, ok=res["ok"], error=res["error"], freed=res["freed"],
@@ -748,7 +1596,7 @@ def _activity_block(git_dir: str) -> Optional[str]:
     return None
 
 
-def _delete_temp_packs(git_dir: str, on_output) -> dict:
+def _delete_temp_packs(git_dir: str, on_output, dry_run: bool = False) -> dict:
     pack_dir = os.path.join(git_dir, "objects", "pack")
     try:
         if not stat.S_ISDIR(os.lstat(pack_dir).st_mode):
@@ -805,26 +1653,30 @@ def _delete_temp_packs(git_dir: str, on_output) -> dict:
                         or time.time() - st2.st_mtime <= TEMP_MIN_AGE_S:
                     skipped.append({"name": name, "reason": "changed during the check"})
                     continue
-                os.unlink(name, dir_fd=dfd)
+                if not dry_run:
+                    os.unlink(name, dir_fd=dfd)
             except OSError as e:
                 skipped.append({"name": name, "reason": str(e)})
                 continue
             size = _alloc(st2) if st2.st_nlink <= 1 else 0
             freed += size
             deleted.append(name)
-            _emit(on_output, "deleted %s (%s)" % (name, human(size)))
+            _emit(on_output, "%s %s (%s)" % ("would delete" if dry_run else "deleted", name, human(size)))
     finally:
         os.close(dfd)
-    return _result(True, None, freed, {"deleted": deleted, "skipped": skipped, "pack_dir": pack_dir})
+    details = {"deleted": deleted, "skipped": skipped, "pack_dir": pack_dir}
+    if dry_run:
+        details = {"dry_run": True, "would_delete": deleted, "skipped": skipped, "pack_dir": pack_dir}
+    return _result(True, None, freed, details)
 
 
-def _worktree_prune(git_dir: str, on_output) -> dict:
+def _worktree_prune(git_dir: str, on_output, dry_run: bool = False) -> dict:
     before = worktrees(git_dir)
     if before["unreachable_worktrees"]:
         # git prunes every worktree it cannot find; it has no way to skip these
         return _result(False, _unreachable_reason(before["unreachable_worktrees"]))
     wt = worktree_of(git_dir)
-    argv = ["git", "-C", wt, "worktree", "prune", "-v"]
+    argv = ["git", "-C", wt, "worktree", "prune", "-v"] + (["-n"] if dry_run else [])
     try:
         cp = subprocess.run(argv, capture_output=True, text=True, timeout=PRUNE_TIMEOUT_S,
                             env=_git_env(), stdin=subprocess.DEVNULL, errors="replace")
@@ -836,10 +1688,12 @@ def _worktree_prune(git_dir: str, on_output) -> dict:
     for l in lines:
         _emit(on_output, l)
     after = worktrees(git_dir)
-    freed = max(0, before["prunable_size"] - after["prunable_size"])
+    freed = before["prunable_size"] if dry_run else max(0, before["prunable_size"] - after["prunable_size"])
     details = {"output": lines, "pruned": [p for p in before["prunable_worktrees"]
-                                           if p not in after["prunable_worktrees"]],
+                                           if dry_run or p not in after["prunable_worktrees"]],
                "worktrees_before": before["worktrees"], "worktrees_after": after["worktrees"]}
+    if dry_run:
+        details = dict(details, dry_run=True, would_delete=list(before["prunable_worktrees"]))
     if cp.returncode != 0:
         return _result(False, "git worktree prune failed (exit %d): %s"
                        % (cp.returncode, (lines[-1] if lines else "")), freed, details)
@@ -858,7 +1712,7 @@ def _objects_size(git_dir: str) -> int:
     return total
 
 
-def _gc(git_dir: str, on_output) -> dict:
+def _gc(git_dir: str, on_output, dry_run: bool = False) -> dict:
     blocked = _activity_block(git_dir)
     if blocked:
         return _result(False, blocked)
@@ -867,6 +1721,12 @@ def _gc(git_dir: str, on_output) -> dict:
     reason = _gc_space_reason(need, free, d)
     if reason:
         return _result(False, "not enough free space: " + reason, 0, {"needs_free": need, "free": free})
+    if dry_run:
+        frees = int(d.get("duplicate_pack_size") or 0)
+        _emit(on_output, "would run `git gc` in %s" % worktree_of(git_dir))
+        return _result(True, None, frees, {"dry_run": True, "would_run": "git -C %s gc" % worktree_of(git_dir),
+                                           "estimated": True, "packs": d.get("packs"),
+                                           "duplicate_pack_size": frees, "needs_free": need, "free": free})
     before = _objects_size(git_dir)
     wt = worktree_of(git_dir)
     # gc also prunes worktrees git can't find (gc.worktreePruneExpire, 3 months by default), including

@@ -39,6 +39,39 @@ A_PRUNE = {"id": "git_worktree_prune", "label": "Prune 1 stale worktree", "frees
 A_GC = {"id": "git_gc", "label": "Run git gc", "frees": 2000, "safety": "caution", "blocked": None,
         "background": True, "confirm": "Run git gc in the background"}
 
+# ---- iteration 3: Bazel. These paths live inside the Caches root but have no node in the scan tree
+# (Bazel items are found by a bounded walk, not by the depth-limited tree): the descriptors are only
+# in result["bazel"], and the two prune actions carry the path of the cache subdirectory they prune.
+BZ_ROOT = L + "/Caches/MonorepoBazel"
+BZ_BASE = BZ_ROOT + "/0123456789abcdef0123456789abcdef"
+BZ_CACHE = BZ_ROOT + "/cache/repos/v1"
+BZ_DL = BZ_CACHE + "/content_addressable"
+BZ_CONT = BZ_CACHE + "/contents"
+A_BZ_BASE = {"id": "bazel_delete_output_base", "path": BZ_BASE, "label": "Delete output base of deleted workspace",
+             "frees": 5000, "safety": "safe", "blocked": None, "background": True,
+             "confirm": "Permanently delete the Bazel output base"}
+A_BZ_DL = {"id": "bazel_prune_repo_cache", "path": BZ_DL, "label": "Prune download cache: 3 entries older than 60 days",
+           "frees": 900, "safety": "safe", "blocked": None, "background": True, "confirm": "Permanently delete 3 entries"}
+A_BZ_CONT = {"id": "bazel_prune_repo_contents", "path": BZ_CONT, "label": "Prune repo contents cache: 0 entries",
+             "frees": 0, "safety": "safe", "blocked": "nothing in this cache is older than 60 days",
+             "background": True, "confirm": "Permanently delete 0 entries"}
+
+
+def bazel_fixture():
+    stats = lambda p, old: {"path": p, "kind": "downloads", "entries": 10, "size": 4000, "freeable": 3000,
+                            "old_entries": old, "old_size": 900 if old else 0, "old_estimated": False,
+                            "estimated": True, "sampled": 10, "max_age_days": 60, "oldest": 1.0, "newest": 2.0}
+    return [{"path": BZ_ROOT, "root": "Caches", "size": 9000, "size_estimated": False,
+             "output_bases": [{"path": BZ_BASE, "workspace": H + "/IdeaProjects/gone", "workspace_state": "missing",
+                               "state": "dead", "server_pid": None, "client_pid": None, "install_base": None,
+                               "last_used": 1.0, "age_days": 90, "size": 5000, "size_estimated": False,
+                               "root": BZ_ROOT, "actions": [dict(A_BZ_BASE)]}],
+             "install_bases": [],
+             "repo_cache": {"path": BZ_CACHE, "root": BZ_ROOT, "size": 4000, "size_estimated": True,
+                            "downloads": stats(BZ_DL, 3), "contents": stats(BZ_CONT, 0),
+                            "actions": [dict(A_BZ_DL), dict(A_BZ_CONT)]},
+             "disk_caches": [], "reclaimable": 5900, "reclaimable_estimated": 0, "servers": []}]
+
 
 def fixture():
     caches = node(L + "/Caches", 1000, 100, [
@@ -132,6 +165,9 @@ class Stubs:
         self.runs = []
         self.reannotated = 0
         self.action_calls = []
+        self.preview_calls = []
+        self.preview_result = {"ok": True, "error": None, "freed": 4096,
+                               "details": {"dry_run": True, "old_entries": 3, "files": 7}}
         self.disk_calls = 0
         self.scan_gate = threading.Event()
         self.scan_gate.set()
@@ -150,8 +186,22 @@ class Stubs:
         self.insights = types.SimpleNamespace(annotate=fake_insights_annotate)
         self.resolver = types.SimpleNamespace(annotate=self.resolver_annotate)
         self.trash = types.SimpleNamespace(move_to_trash=self.move_to_trash, reveal_in_finder=lambda p: None)
-        self.actions = types.SimpleNamespace(run=self.actions_run)
+        self.bazel_state = "dead"      # what `ps` says right now, as opposed to the scan's state
+        self.bazel_info_calls = []
+        self.actions = types.SimpleNamespace(run=self.actions_run, preview=self.actions_preview,
+                                             bazel_servers=lambda: [],
+                                             output_base_info=self.output_base_info,
+                                             ACTION_IDS=("git_delete_temp_packs", "git_worktree_prune", "git_gc",
+                                                         "bazel_delete_output_base", "bazel_delete_install_base",
+                                                         "bazel_prune_repo_cache", "bazel_prune_repo_contents"))
         self.disk = types.SimpleNamespace(overview=self.overview)
+
+    def output_base_info(self, path, servers=None, stale_days=None, now=None):
+        self.bazel_info_calls.append(path)
+        running = self.bazel_state == "running"
+        return {"path": path, "workspace": H + "/IdeaProjects/gone", "state": self.bazel_state,
+                "server_pid": 4242 if running else None, "client_pid": None,
+                "servers_unknown": False}
 
     def pipeline_run(self, prev=None, only=None, max_depth=3, progress=None, cancel=None):
         self.runs.append({"prev": prev, "only": only, "max_depth": max_depth})
@@ -199,6 +249,10 @@ class Stubs:
             on_output("line2")
         self.action_gate.wait(10)
         return dict(self.action_result)
+
+    def actions_preview(self, action_id, path, allowed_roots, on_output=None, max_age_days=None):
+        self.preview_calls.append((action_id, path, list(allowed_roots)))
+        return dict(self.preview_result)
 
     def overview(self):
         self.disk_calls += 1
@@ -888,6 +942,154 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertIn("lsof missing", j["error"])
         self.assertEqual(self.stubs.runs, [])
+
+    # ---- iteration 3: bazel preview / actions ----
+    def add_bazel(self, with_node=False):
+        self.app.result["bazel"] = bazel_fixture()
+        if with_node:   # real output bases do have a node (depth 3 under the Caches root)
+            caches = next(r for r in self.app.result["roots"] if r["label"] == "Caches")
+            caches["children"].append(node(BZ_ROOT, 9000, 20, [node(BZ_BASE, 5000, 10)]))
+        self.app.version += 1
+        return copy.deepcopy(self.app.result)
+
+    def test_trash_inside_a_live_bazel_output_base_is_refused(self):
+        """The scan's state may be days old, so the processes are listed again at trash time."""
+        self.add_bazel(with_node=True)
+        self.stubs.bazel_state = "running"      # result["bazel"] still says "dead"
+        status, j = self.jreq("POST", "/api/trash", {"path": BZ_BASE})
+        self.assertEqual(status, 409, j)
+        self.assertIn("Bazel", j["error"])
+        self.assertIn("4242", j["error"])
+        self.assertEqual(self.stubs.trashed, [])
+        self.assertEqual(self.stubs.bazel_info_calls, [BZ_BASE])
+        # once nothing holds it, the trash goes through as usual
+        self.stubs.bazel_state = "dead"
+        status, j = self.jreq("POST", "/api/trash", {"path": BZ_BASE})
+        self.assertEqual(status, 200, j)
+        self.assertEqual([t[0] for t in self.stubs.trashed], [BZ_BASE])
+
+    def test_trash_outside_a_bazel_base_does_not_ask_about_bazel(self):
+        self.add_bazel(with_node=True)
+        self.stubs.bazel_state = "running"
+        status, j = self.jreq("POST", "/api/trash", {"path": L + "/Caches/com.example.tool"})
+        self.assertEqual(status, 200, j)
+        self.assertEqual(self.stubs.bazel_info_calls, [])
+
+    def preview(self, action, path, **kw):
+        body = {"path": path, "action": action, "preview": True}
+        body.update(kw.pop("body", {}))
+        return self.jreq("POST", "/api/action", body, **kw)
+
+    def test_preview_measures_without_creating_a_job_or_changing_state(self):
+        before = self.add_bazel()
+        version = self.app.version
+        status, j = self.preview("bazel_delete_output_base", BZ_BASE)
+        self.assertEqual(status, 200, j)
+        self.assertTrue(j["ok"])
+        self.assertEqual(j["freed"], 4096)
+        self.assertEqual(j["details"], {"dry_run": True, "old_entries": 3, "files": 7})
+        self.assertEqual((j["preview"], j["action"], j["path"]), (True, "bazel_delete_output_base", BZ_BASE))
+        self.assertEqual(j["label"], A_BZ_BASE["label"])
+        self.assertNotIn("blocked", j)
+        aid, path, roots = self.stubs.preview_calls[0]
+        self.assertEqual((aid, path), ("bazel_delete_output_base", BZ_BASE))
+        self.assertIn(L + "/Caches", roots)
+        # nothing ran, nothing was journalled, nothing moved
+        self.assertEqual(self.stubs.action_calls, [])
+        self.assertEqual(self.jreq("GET", "/api/jobs")[1], [])
+        self.assertEqual(self.app.rescan_log, [])
+        self.assertEqual(self.stubs.runs, [])
+        self.assertEqual(self.stubs.reannotated, 0)
+        self.assertEqual(self.stubs.saved, [])
+        self.assertEqual(self.app.version, version)
+        self.assertEqual(self.app.result, before)
+
+    def test_preview_needs_no_confirm_and_works_for_a_blocked_action(self):
+        self.add_bazel()
+        for extra in ({}, {"confirm": False}):
+            self.stubs.preview_calls = []
+            status, j = self.preview("bazel_prune_repo_cache", BZ_DL, body=extra)
+            self.assertEqual(status, 200, j)
+            self.assertEqual(self.stubs.preview_calls[0][:2], ("bazel_prune_repo_cache", BZ_DL))
+        # a blocked descriptor is previewable — the point is seeing why — but says so in the body
+        status, j = self.preview("bazel_prune_repo_contents", BZ_CONT)
+        self.assertEqual(status, 200, j)
+        self.assertEqual(j["blocked"], "nothing in this cache is older than 60 days")
+        self.assertEqual(j["freed"], 4096)
+        self.assertEqual(self.stubs.preview_calls[-1][:2], ("bazel_prune_repo_contents", BZ_CONT))
+        # running it for real is still refused
+        status, j = self.jreq("POST", "/api/action", {"path": BZ_CONT, "action": "bazel_prune_repo_contents",
+                                                      "confirm": True})
+        self.assertEqual(status, 409)
+        self.assertIn("nothing in this cache is older than 60 days", j["error"])
+        self.assertEqual(self.stubs.action_calls, [])
+
+    def test_preview_validation(self):
+        self.add_bazel()
+        status, j = self.preview("bazel_rm_rf", BZ_BASE)
+        self.assertEqual(status, 400)
+        self.assertIn("unknown action", j["error"])
+        status, _ = self.preview("bazel_delete_output_base", "relative/base")
+        self.assertEqual(status, 400)
+        status, j = self.preview("bazel_delete_output_base", "/private/var/tmp/_bazel_x/abc")
+        self.assertEqual(status, 403)
+        self.assertIn("outside", j["error"])
+        status, _ = self.preview("bazel_delete_output_base", L + "/Caches/MonorepoBazel/nope")
+        self.assertEqual(status, 404)
+        # known path, but this action is not one of the ones offered for it
+        status, j = self.preview("bazel_prune_repo_cache", BZ_BASE)
+        self.assertEqual(status, 409)
+        self.assertIn("not available", j["error"])
+        status, j = self.preview("git_gc", H + "/IdeaProjects/ultimate/out")
+        self.assertEqual(status, 409)
+        self.assertEqual(self.stubs.preview_calls, [])
+        self.assertEqual(self.jreq("GET", "/api/jobs")[1], [])
+
+    def test_preview_requires_token_and_a_good_host(self):
+        self.add_bazel()
+        status, _ = self.preview("bazel_delete_output_base", BZ_BASE, token=False)
+        self.assertEqual(status, 403)
+        status, _ = self.preview("bazel_delete_output_base", BZ_BASE, host="evil.example:%d" % self.port)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.stubs.preview_calls, [])
+
+    def test_bazel_action_still_goes_through_the_job_path(self):
+        self.add_bazel()
+        self.stubs.action_gate.clear()
+        self.stubs.scan_gate.clear()  # hold the follow-up rescan so the immediate update can be inspected
+        self.stubs.action_result = {"ok": True, "error": None, "freed": 500, "details": {"dry_run": False}}
+        status, j = self.act("bazel_delete_output_base", path=BZ_BASE)
+        self.assertEqual(status, 202, j)
+        self.assertTrue(j["background"])
+        self.assertEqual(j["job"]["state"], "running")
+        self.assertEqual(j["job"]["label"], A_BZ_BASE["label"])
+        self.stubs.action_gate.set()
+        for t in self.app.job_threads:
+            t.join(5)
+        aid, path, roots = self.stubs.action_calls[0]
+        self.assertEqual((aid, path), ("bazel_delete_output_base", BZ_BASE))
+        self.assertIn(L + "/Caches", roots)
+        status, jobs = self.jreq("GET", "/api/jobs")
+        self.assertEqual((jobs[0]["state"], jobs[0]["freed"]), ("done", 500))
+        self.assertEqual(jobs[0]["rescan"], ["Caches"])
+        self.assertEqual(self.app.rescan_log, [["Caches"]])
+        # the view is updated right away: the freed bytes come off the covering root until the rescan lands
+        self.assertEqual(self.find(L + "/Caches", "Caches")["size"], 500)
+        self.assertEqual(self.stubs.reannotated, 1)
+        self.stubs.scan_gate.set()
+        self.join_scans()
+        self.assertEqual(self.stubs.runs[-1]["only"], ["Caches"])
+        self.assertEqual(self.stubs.preview_calls, [])
+
+    def test_prune_action_path_is_a_cache_subdirectory(self):
+        # the prune descriptors live on the repo_cache entry but carry content_addressable / contents
+        self.add_bazel()
+        status, j = self.act("bazel_prune_repo_cache", path=BZ_DL)
+        self.assertEqual(status, 202, j)
+        for t in self.app.job_threads:
+            t.join(5)
+        self.assertEqual(self.stubs.action_calls[0][:2], ("bazel_prune_repo_cache", BZ_DL))
+        self.join_scans()
 
     # ---- iteration 2: trash ----
     def test_trash_git_dir_refused(self):

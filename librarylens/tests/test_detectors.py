@@ -10,10 +10,22 @@ from typing import List, Optional
 from unittest import mock
 
 from librarylens import actions, detectors
-from librarylens.tests.test_actions import OLD, git, make_repo, put
+from librarylens.tests.test_actions import (MD5, OLD, git, make_disk_cache, make_install_base,
+                                            make_output_base, make_repo, make_repo_cache, put)
 
 GIT_KEYS = {"repo", "pack_size", "packs", "largest_pack", "loose_size", "loose_count", "garbage_size",
             "garbage_files", "prunable_worktrees", "worktrees", "gc_running", "fetch_running", "last_commit"}
+
+
+def find(result: dict, path: str) -> dict:
+    """The real tree node with that path (synthetic stubs and link roots are not nodes)."""
+    stack = list(result["roots"])
+    while stack:
+        n = stack.pop()
+        if n.get("path") == path and not n.get("synthetic") and not n.get("link_root"):
+            return n
+        stack.extend(n.get("children") or [])
+    raise KeyError(path)
 
 
 def node(path: str, size: int = 0, children: Optional[List[dict]] = None, **extra) -> dict:
@@ -96,13 +108,7 @@ class DetectorsTest(unittest.TestCase):
         return {"home": h, "roots": [tree, mail, support], "special": special}
 
     def find(self, path: str) -> dict:
-        stack = list(self.result["roots"])
-        while stack:
-            n = stack.pop()
-            if n.get("path") == path and not n.get("synthetic") and not n.get("link_root"):
-                return n
-            stack.extend(n.get("children") or [])
-        raise KeyError(path)
+        return find(self.result, path)
 
     def test_annotate_shape(self) -> None:
         t0 = time.time()
@@ -244,6 +250,244 @@ class DetectorsTest(unittest.TestCase):
                 for n in fn:
                     st = os.lstat(os.path.join(dp, n))
                     out[os.path.join(dp, n)] = (st.st_size, st.st_mtime)
+            return out
+        before = snapshot()
+        detectors.annotate(self.result)
+        self.assertEqual(snapshot(), before)
+
+
+
+BAZEL_BASE_KEYS = {"path", "workspace", "workspace_state", "state", "server_pid", "client_pid",
+                   "install_base", "last_used", "age_days", "size", "size_estimated", "root"}
+CACHE_STAT_KEYS = {"path", "kind", "entries", "size", "freeable", "old_entries", "old_size",
+                   "old_estimated", "estimated", "sampled", "max_age_days", "oldest", "newest"}
+
+
+class BazelDetectorTest(unittest.TestCase):
+    """detectors.bazel_annotate on a fake output_user_root (CONTRACT "Iteration 3 - Bazel reclaim")."""
+
+    def setUp(self) -> None:
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="librarylens-bzltest-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        self.caches = os.path.join(self.tmp, "Caches")
+        self.ur = os.path.join(self.caches, "MonorepoBazel")
+        os.makedirs(self.ur)
+        self.wsdir = os.path.join(self.tmp, "ws")
+        self.live = os.path.join(self.wsdir, "live")
+        os.makedirs(self.live)
+        os.makedirs(os.path.join(self.wsdir, "keep"))   # so "gone" reads as missing, not unmounted
+        self.gone = os.path.join(self.wsdir, "gone")
+        self.install = make_install_base(self.ur, MD5[3], age_days=90)
+        self.spare = make_install_base(self.ur, "f" * 32, age_days=90)
+        self.dead = make_output_base(self.ur, MD5[0], workspace=self.gone, install=self.install,
+                                     age_days=90)
+        self.active = make_output_base(self.ur, MD5[1], workspace=self.live, age_days=5)
+        self.stale = make_output_base(self.ur, MD5[2], workspace=self.live, age_days=90)
+        self.v1 = make_repo_cache(self.ur, old=2, young=3, old_days=90, young_days=20)
+        self.disk_cache = make_disk_cache(os.path.join(self.caches, "monorepo-bazel-cache"), gc=True)
+        self.result = self.build_result()
+        p = mock.patch.object(actions, "bazel_servers", return_value=[])
+        self.servers = p.start()
+        self.addCleanup(p.stop)
+
+    def build_result(self) -> dict:
+        """A scan tree holding some of the Bazel directories; the rest must be found on disk."""
+        cache = os.path.join(self.ur, "cache")
+        mono = node(self.ur, 900000, [
+            node(self.dead, 1110000),
+            node(self.active, 2220000),
+            node(os.path.join(self.ur, "install"), 44000, [node(self.install, 44000)]),
+            node(cache, 55000, [node(os.path.join(cache, "repos"), 55000, [node(self.v1, 55000)])]),
+        ])
+        root = node(self.caches, 3000000, [mono, node(self.disk_cache, 33000)],
+                    label="Caches", category="dev_cache", nested_in=None)
+        return {"home": self.home, "roots": [root], "special": []}
+
+    def test_bazel_shape_and_node_kinds(self) -> None:
+        detectors.annotate(self.result)
+        self.assertNotIn("bazel_error", self.result)
+        self.assertEqual(len(self.result["bazel"]), 1)
+        e = self.result["bazel"][0]
+        self.assertEqual(e["path"], self.ur)
+        self.assertEqual(e["root"], "Caches")
+        self.assertEqual(e["size"], 900000)
+        self.assertFalse(e["size_estimated"])
+        self.assertEqual(e["servers"], [])
+
+        # output bases: biggest first, each one a BazelBase plus its actions
+        self.assertEqual([b["path"] for b in e["output_bases"]], [self.active, self.dead, self.stale])
+        self.assertEqual([b["state"] for b in e["output_bases"]], ["active", "dead", "stale"])
+        active, dead, stale = e["output_bases"]
+        self.assertTrue(BAZEL_BASE_KEYS <= set(dead), BAZEL_BASE_KEYS - set(dead))
+        self.assertEqual((dead["workspace"], dead["workspace_state"]), (self.gone, "missing"))
+        self.assertEqual(dead["install_base"], self.install)
+        self.assertEqual(dead["root"], self.ur)
+        self.assertEqual(dead["age_days"], 90)
+        self.assertEqual(dead["size"], 1110000)
+        self.assertFalse(dead["size_estimated"])
+        self.assertEqual([a["id"] for a in dead["actions"]], ["bazel_delete_output_base"])
+        self.assertIsNone(dead["actions"][0]["blocked"])
+        self.assertEqual(dead["actions"][0]["frees"], 1110000)
+        self.assertEqual(active["actions"], [])        # an active base is never offered for deletion
+
+        n = find(self.result, self.dead)
+        self.assertEqual(n["kind"], "bazel_output_base")
+        self.assertEqual(n["details"]["state"], "dead")
+        self.assertEqual([a["id"] for a in n["actions"]], ["bazel_delete_output_base"])
+        a = find(self.result, self.active)
+        self.assertEqual(a["kind"], "bazel_output_base")
+        self.assertNotIn("actions", a)
+
+        # install bases
+        ibs = {b["path"]: b for b in e["install_bases"]}
+        self.assertEqual(set(ibs), {self.install, self.spare})
+        self.assertEqual(ibs[self.install]["used_by"], [self.dead])
+        self.assertTrue(ibs[self.install]["in_use"])
+        self.assertEqual(ibs[self.install]["size"], 44000)
+        self.assertIn("still use", ibs[self.install]["actions"][0]["blocked"])
+        self.assertFalse(ibs[self.spare]["in_use"])
+        self.assertIsNone(ibs[self.spare]["actions"][0]["blocked"])
+        self.assertEqual(find(self.result, self.install)["kind"], "bazel_install_base")
+
+        # repository cache
+        rc = e["repo_cache"]
+        self.assertEqual((rc["path"], rc["root"]), (self.v1, self.ur))
+        self.assertFalse(rc["size_estimated"])
+        for key, sub in (("downloads", "content_addressable"), ("contents", "contents")):
+            st = rc[key]
+            self.assertTrue(CACHE_STAT_KEYS <= set(st), CACHE_STAT_KEYS - set(st))
+            self.assertEqual(st["path"], os.path.join(self.v1, sub))
+            self.assertEqual((st["entries"], st["old_entries"]), (5, 2))
+            self.assertFalse(st["old_estimated"])
+        ids = {x["id"]: x for x in rc["actions"]}
+        self.assertEqual(set(ids), {"bazel_prune_repo_cache", "bazel_prune_repo_contents"})
+        self.assertEqual(ids["bazel_prune_repo_cache"]["frees"], rc["downloads"]["old_size"])
+        self.assertEqual(ids["bazel_prune_repo_contents"]["path"], os.path.join(self.v1, "contents"))
+        self.assertEqual(find(self.result, self.v1)["kind"], "bazel_repo_cache")
+
+        # the disk cache beside the output_user_root is read-only and listed with it
+        self.assertEqual([d["path"] for d in e["disk_caches"]], [self.disk_cache])
+        dc = e["disk_caches"][0]
+        self.assertEqual((dc["root"], dc["gc"], dc["size"]), (self.ur, True, 33000))
+        dn = find(self.result, self.disk_cache)
+        self.assertEqual(dn["kind"], "bazel_disk_cache")
+        self.assertNotIn("actions", dn)
+
+        # the output_user_root itself
+        r = find(self.result, self.ur)
+        self.assertEqual(r["kind"], "bazel_root")
+        self.assertNotIn("actions", r)
+        self.assertEqual(r["details"]["output_bases"], 3)
+        self.assertEqual(r["details"]["install_bases"], 2)
+        self.assertEqual((r["details"]["dead"], r["details"]["stale"], r["details"]["running"]),
+                         (1, 1, 0))
+
+        expected = (1110000 + stale["size"] + ibs[self.spare]["size"]
+                    + rc["downloads"]["old_size"] + rc["contents"]["old_size"])
+        self.assertEqual(e["reclaimable"], expected)
+        self.assertEqual(e["reclaimable_estimated"], 0)
+        self.assertEqual(r["details"]["reclaimable"], expected)
+
+    def test_size_from_the_tree_or_from_a_bounded_walk(self) -> None:
+        detectors.annotate(self.result)
+        bases = {b["path"]: b for b in self.result["bazel"][0]["output_bases"]}
+        # in the tree: the scanner's number, whatever the disk says
+        self.assertEqual(bases[self.dead]["size"], 1110000)
+        self.assertFalse(bases[self.dead]["size_estimated"])
+        # not in the tree: measured here
+        self.assertEqual(bases[self.stale]["size"], actions.measure_tree(self.stale)["size"])
+        self.assertGreater(bases[self.stale]["size"], 0)
+        self.assertFalse(bases[self.stale]["size_estimated"])
+
+    def test_budget_exhausted_degrades_to_estimates(self) -> None:
+        idx = detectors._index(self.result)
+        detectors.bazel_annotate(self.result, idx, time.time(), budget_s=-1)
+        e = self.result["bazel"][0]
+        bases = {b["path"]: b for b in e["output_bases"]}
+        self.assertIsNone(e["repo_cache"])                      # no time left to read the cache
+        self.assertTrue(bases[self.stale]["size_estimated"])
+        self.assertEqual(bases[self.stale]["size"], 0)
+        self.assertEqual(bases[self.dead]["size"], 1110000)     # from the tree: no walk needed
+        self.assertFalse(bases[self.dead]["size_estimated"])
+
+    def test_running_server_blocks_every_base(self) -> None:
+        server = {"pid": 77, "output_base": self.active, "install_base": self.install,
+                  "output_user_root": self.ur, "workspace": self.live, "cmd": "java -jar A-server.jar"}
+        self.servers.return_value = [server]
+        detectors.annotate(self.result)
+        e = self.result["bazel"][0]
+        self.assertEqual(e["servers"], [{"pid": 77, "output_base": self.active, "workspace": self.live}])
+        bases = {b["path"]: b for b in e["output_bases"]}
+        self.assertEqual(bases[self.active]["state"], "running")
+        self.assertEqual(bases[self.active]["server_pid"], 77)
+        self.assertIn("77", bases[self.active]["actions"][0]["blocked"])
+        self.assertEqual(find(self.result, self.ur)["details"]["running"], 1)
+        self.assertIn("77", {b["path"]: b for b in e["install_bases"]}[self.install]["actions"][0]
+                      ["blocked"])
+
+        # ps failed: nothing may be deleted until we can rule a server out
+        self.servers.return_value = None
+        detectors.annotate(self.result)
+        e = self.result["bazel"][0]
+        self.assertEqual(e["servers"], [])
+        for b in e["output_bases"]:
+            self.assertEqual(b["state"], "running", b["path"])
+            self.assertIn("could not list processes", b["actions"][0]["blocked"])
+        self.assertEqual(e["reclaimable"], e["repo_cache"]["actions"][0]["frees"]
+                         + e["repo_cache"]["actions"][1]["frees"])
+
+    def test_discovery_from_an_md5_node_and_a_bazel_scan_root(self) -> None:
+        dev = os.path.join(self.tmp, "dev")
+        plain = os.path.join(dev, "buildroot")          # nothing in the name says Bazel
+        shared = os.path.join(dev, "shared-build-root")
+        os.makedirs(plain)
+        os.makedirs(shared)
+        b1 = make_output_base(plain, MD5[0], workspace=self.gone, age_days=90)
+        b2 = make_output_base(shared, MD5[1], workspace=self.gone, age_days=90)
+        tree = node(dev, 10, [node(b1, 5)])             # only the md5 child is in the tree
+        root = node(shared, 7, [], label="Bazel", category="bazel", nested_in=None)
+        result = {"home": self.home, "roots": [tree, root], "special": []}
+        detectors.annotate(result)
+        self.assertEqual(sorted(x["path"] for x in result["bazel"]), sorted([plain, shared]))
+        by_path = {x["path"]: x for x in result["bazel"]}
+        self.assertEqual([b["path"] for b in by_path[plain]["output_bases"]], [b1])
+        self.assertEqual([b["path"] for b in by_path[shared]["output_bases"]], [b2])
+        self.assertEqual(by_path[shared]["root"], "Bazel")
+        self.assertEqual(find(result, b1)["kind"], "bazel_output_base")
+        self.assertEqual(find(result, shared)["kind"], "bazel_root")
+        # a directory that only holds hash-named children is not an output_user_root
+        self.assertNotIn(os.path.join(self.ur, "install"), by_path)
+
+    def test_reannotate_drops_a_deleted_output_base(self) -> None:
+        detectors.annotate(self.result)
+        shutil.rmtree(self.dead)
+        detectors.annotate(self.result)
+        e = self.result["bazel"][0]
+        self.assertEqual([b["path"] for b in e["output_bases"]], [self.active, self.stale])
+        self.assertNotIn("kind", find(self.result, self.dead))
+        self.assertEqual(find(self.result, self.ur)["details"]["dead"], 0)
+        ibs = {b["path"]: b for b in e["install_bases"]}
+        self.assertEqual(ibs[self.install]["used_by"], [])
+        self.assertIsNone(ibs[self.install]["actions"][0]["blocked"])
+
+    def test_bazel_failure_never_costs_the_rest_of_the_annotation(self) -> None:
+        self.servers.side_effect = RuntimeError("boom")
+        detectors.annotate(self.result)
+        self.assertEqual(self.result["bazel"], [])
+        self.assertEqual(self.result["bazel_error"], "RuntimeError: boom")
+        self.assertEqual(self.result["git_repos"], [])
+        self.assertIn("projects", self.result)
+        self.assertIsInstance(self.result["detect_duration_s"], float)
+
+    def test_annotate_never_writes_to_the_bazel_directories(self) -> None:
+        def snapshot():
+            out = {}
+            for dirpath, dirnames, filenames in os.walk(self.caches):
+                for n in dirnames + filenames:
+                    p = os.path.join(dirpath, n)
+                    st = os.lstat(p)
+                    out[p] = (st.st_size, st.st_mtime)
             return out
         before = snapshot()
         detectors.annotate(self.result)

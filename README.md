@@ -90,6 +90,7 @@ rescanned in the background.
 python3 -m librarylens                          # same as `serve`
 python3 -m librarylens serve [--port 8765] [--no-browser]
 python3 -m librarylens scan [--top 30] [--depth 3] [--cached] [-q]
+python3 -m librarylens bazel [--cached] [--apply] [--yes] [--stale-days 30] [--cache-age 60]
 ```
 
 `serve` starts the browser UI. If the port is taken, it tries the next nine. `--no-browser`
@@ -104,6 +105,23 @@ the top cleanup candidates with their reasons, git repositories and the biggest 
 | `--depth N` | Folder depth kept in the tree (default 3). Sizes are always complete; deeper levels are just not listed. |
 | `--cached` | Print the report from the last scan instead of scanning again. |
 | `-q`, `--quiet` | No progress line while scanning. |
+
+`bazel` reports what Bazel is using — one output base per workspace path, the install bases, the
+repository download cache and repo contents cache, and the disk cache — and reclaims the parts Bazel
+never cleans by itself. **It is a dry run unless you pass `--apply`**: it measures each item for real
+and prints what would be freed, without deleting anything.
+
+| Option | Meaning |
+|---|---|
+| `--apply` | Actually delete. Asks for confirmation first (`--yes` skips the prompt). |
+| `--stale-days N` | An output base unused for this long counts as stale (default 30). |
+| `--cache-age N` | Prune repository cache entries older than N days (default 60, minimum 7). |
+| `--cached` | Use the last scan instead of scanning again. |
+
+An output base is only offered when its workspace is gone or it has been unused for `--stale-days`,
+never while a Bazel server or client holds it, and never if it was used in the last 24 hours. The
+disk cache is reported but never touched: Bazel trims it itself when `--experimental_disk_cache_gc_max_size`
+is set.
 
 Two developer helpers:
 
@@ -127,8 +145,10 @@ python3 -m librarylens.disk                          # disk overview as JSON
 
 ## Safety model
 
-- **Nothing happens without a click.** Scans only read. Every change is Move to Trash or one of the
-  three git actions, and each needs an explicit confirmation in the UI.
+- **Nothing happens without a click.** Scans only read. Every change is Move to Trash, one of the
+  three git actions, or one of the four Bazel reclaim actions, and each needs an explicit
+  confirmation in the UI. In the UI every action shows a measured preview before it runs, and on the
+  command line `bazel` is a dry run unless you pass `--apply`.
 - **Every change is checked again at the moment it runs.** Ratings and buttons in the UI are only
   advice. Move to Trash refuses `/`, your home folder, `~/Library`, the Trash itself, any scanned
   location's root, anything outside the scanned locations, anything inside a `.git` folder or a bare
@@ -139,8 +159,12 @@ python3 -m librarylens.disk                          # disk overview as JSON
   volumes.
 - **Local only.** The server listens on `127.0.0.1` only, checks the `Host` header, and accepts
   changes only with a token that is generated per run and embedded in the page.
-- **Audit log.** Every trash and git action, successful or not, is appended as one JSON line to
-  `~/.librarylens/actions.log`.
+- **Deleting Bazel state never follows a symlink** (an output base is full of them: `install` points
+  at the install base, `execroot` into your source tree), and bytes that are hard-linked elsewhere —
+  repo cache content shared with a live output base — are not counted as freed, because removing one
+  link does not free them.
+- **Audit log.** Every trash, git and Bazel action, successful or not, is appended as one JSON line to
+  `~/.librarylens/actions.log`; dry runs are logged too, marked `"dry_run": true`.
 
 ## Files LibraryLens writes
 

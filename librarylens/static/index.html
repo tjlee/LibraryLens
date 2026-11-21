@@ -221,6 +221,18 @@ tr.actrow:hover { background: none; }
 .actbtn.safe .al::before { content: "● "; color: var(--safe); } .actbtn.caution .al::before { content: "● "; color: var(--caution); }
 .actbtn:disabled { opacity: .6; }
 .blockmsg { font-size: 11px; color: var(--caution); white-space: normal; }
+/* bazel */
+.badge.st-running { color: var(--accent); background: var(--sel); border-color: transparent; font-weight: 600; }
+.badge.st-dead { color: var(--danger); background: var(--danger-bg); border-color: transparent; }
+.badge.st-stale { color: var(--caution); background: var(--caution-bg); border-color: transparent; }
+.badge.st-active { color: var(--safe); background: var(--safe-bg); border-color: transparent; }
+.badge.st-unreachable, .badge.st-unknown { color: var(--muted); background: var(--panel2); border-color: transparent; }
+.card h3 { margin: 16px 0 6px; font-size: 13px; }
+.card h3:first-of-type { margin-top: 10px; }
+.card .tablewrap table { border-radius: 6px; }
+.card td .actbtns { padding: 2px 0; }
+.bzinfo { display: flex; gap: 10px; align-items: baseline; background: var(--panel2); border-radius: 8px; padding: 8px 12px; margin-bottom: 6px; flex-wrap: wrap; }
+.bzinfo .sub { font-size: 11.5px; color: var(--muted); }
 .jobs { margin-top: 16px; }
 .job { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); margin-bottom: 8px; overflow: hidden; }
 .job .jh { display: flex; gap: 10px; align-items: center; padding: 7px 10px; flex-wrap: wrap; }
@@ -292,7 +304,7 @@ const PHASES = [["scan", "Scanning"], ["disk", "Reading disk layout"], ["apps", 
 const LOCK_MSG = "partially unreadable — grant Full Disk Access to Terminal";
 const GIT_MSG = "Inside a git repository's .git folder — use the git cleanup actions (Git repos tab) instead";
 const ROW_LIMIT = 400;
-const VIEWS = [["disk", "Disk"], ["folders", "Folders"], ["big", "Big files"], ["git", "Git repos"], ["top", "Candidates"]];
+const VIEWS = [["disk", "Disk"], ["folders", "Folders"], ["big", "Big files"], ["git", "Git repos"], ["bazel", "Bazel"], ["top", "Candidates"]];
 
 let DATA = null;           // ScanResult
 let STATUS = null;         // last /api/status
@@ -639,7 +651,8 @@ function renderSidebar() {
 }
 
 function tabsHtml() {
-  const cnt = { big: (DATA.big_files || []).length, git: (DATA.git_repos || []).length, top: ((DATA.summary || {}).top_candidates || []).length };
+  const cnt = { big: (DATA.big_files || []).length, git: (DATA.git_repos || []).length, bazel: (DATA.bazel || []).length,
+                top: ((DATA.summary || {}).top_candidates || []).length };
   return `<div class="tabs" role="tablist">` + VIEWS.map(([k, l]) =>
     `<button type="button" role="tab" data-view="${k}" class="${view === k ? "on" : ""}" aria-selected="${view === k}">${esc(l)}${cnt[k] ? `<span class="cnt">${cnt[k]}</span>` : ""}</button>`).join("") + `</div>`;
 }
@@ -663,6 +676,7 @@ function renderMain() {
   if (view === "disk") renderDisk(m);
   else if (view === "big") renderBig(m);
   else if (view === "git") renderGit(m);
+  else if (view === "bazel") renderBazel(m);
   else if (view === "top") renderTopView(m);
   else renderFolders(m);
   renderProgress();
@@ -1206,12 +1220,152 @@ function renderGitTable() {
   list.sort((a, b) => { const x = v(a), y = v(b); return st.d * (typeof x === "string" ? x.localeCompare(y) : x - y); });
   renderRows(list, 0, (DATA.git_repos || []).length ? "Nothing matches the filter" : "No git repositories found in this scan (needs a full v2 scan).", gitRowHtml, GIT_COLS, st);
 }
+// ---------- bazel tab ----------
+// state badge -> [label, explanation]; "running"/"unreachable" come with a reason, the rest are plain
+const BZ_STATE = {
+  running: ["running", "A Bazel server or client is using this output base right now"],
+  dead: ["workspace gone", "The workspace this output base belongs to no longer exists"],
+  stale: ["stale", "Not used for a long time (older than the stale cutoff)"],
+  active: ["active", "The workspace exists and this output base was used recently"],
+  unreachable: ["unreachable", "The workspace cannot be checked right now (unmounted drive, share or unreadable location)"],
+};
+let BZ = [];   // action buttons currently rendered on the Bazel tab: {path, d, title}
+function wsLabel(p) {
+  const a = String(p || "").replace(/\/+$/, "").split("/").filter(Boolean);
+  return a.length > 1 ? a.slice(-2).join("/") : a[0] || "unknown workspace";
+}
+function bzSize(x) { return esc((x && x.size_estimated ? "~" : "") + fmtSize(x ? x.size : null)); }
+function bzStateBadge(b) {
+  const s = BZ_STATE[b.state] || [b.state || "unknown", ""];
+  const pid = b.server_pid || b.client_pid;
+  return `<span class="badge st-${esc(b.state || "unknown")}" title="${esc(s[1])}">${esc(s[0])}${pid ? " · pid " + esc(pid) : ""}</span>`;
+}
+function bzBtn(fallbackPath, d, title) {
+  const path = d.path || fallbackPath;
+  const job = JOBS.find((j) => j.state === "running" && j.path === path);
+  const i = BZ.push({ path, d, title }) - 1;
+  const why = d.blocked ? "Blocked: " + d.blocked : job ? "This action is already running" : d.confirm || "";
+  return `<button type="button" class="actbtn ${esc(d.safety || "")}" data-bz="${i}"${d.blocked || job ? " disabled" : ""} title="${esc(why)}">
+    <span class="al">${esc(d.label || d.id)}</span><span class="as">${esc(freesTxt(d))}${d.background ? " · runs in background" : ""}${job ? " · running…" : ""}</span>${d.blocked ? `<span class="blockmsg">Blocked: ${esc(d.blocked)}</span>` : ""}</button>`;
+}
+function bzActs(path, acts, title, empty) {
+  const html = (acts || []).map((d) => bzBtn(path, d, title)).join("");
+  return `<div class="actbtns">${html || `<span class="faint">${esc(empty || "No action offered.")}</span>`}</div>`;
+}
+function bzBases(e) {
+  const bs = e.output_bases || [];
+  if (!bs.length) return "";
+  return `<h3>Output bases <span class="muted">· one per workspace path · ${bs.length}</span></h3>
+    <div class="tablewrap"><table><thead><tr><th>Workspace</th><th>State</th><th class="num">Size</th><th>Last used</th><th>Cleanup</th></tr></thead><tbody>` +
+    bs.map((b) => `<tr>
+      <td><div class="name"><div class="n1"><span class="t" title="${esc(b.workspace || "unknown workspace")}">${esc(wsLabel(b.workspace))}</span>${b.workspace_state === "missing" ? `<span class="badge notinst" title="${esc(b.workspace || "")} no longer exists">deleted</span>` : ""}</div>
+        <div class="reason mono" title="${esc(b.path)}">${esc(tilde(b.path))}</div></div></td>
+      <td>${bzStateBadge(b)}</td>
+      <td class="num">${bzSize(b)}</td>
+      <td class="muted" title="${b.last_used ? esc(new Date(b.last_used * 1000).toLocaleString()) : ""}">${esc(ago(b.last_used))}${b.age_days != null ? `<div class="faint">${esc(fmtNum(b.age_days))} d</div>` : ""}</td>
+      <td>${bzActs(b.path, b.actions, wsLabel(b.workspace), b.state === "active" ? "In use — nothing to clean up." : "No action offered.")}</td></tr>`).join("") +
+    `</tbody></table></div>`;
+}
+function bzInstalls(e) {
+  const is = e.install_bases || [];
+  if (!is.length) return "";
+  return `<h3>Install bases <span class="muted">· unpacked Bazel releases · ${is.length}</span></h3>
+    <div class="tablewrap"><table><thead><tr><th>Install base</th><th>Used by</th><th class="num">Size</th><th>Last used</th><th>Cleanup</th></tr></thead><tbody>` +
+    is.map((b) => {
+      const used = b.used_by || [];
+      return `<tr>
+      <td><div class="name"><div class="n1"><span class="t mono" title="${esc(b.path)}">${esc(baseName(b.path).slice(0, 12))}…</span>${b.server_pid ? `<span class="badge st-running">server pid ${esc(b.server_pid)}</span>` : ""}</div>
+        <div class="reason mono" title="${esc(b.path)}">${esc(tilde(dirName(b.path)))}</div></div></td>
+      <td class="muted" title="${esc(used.map(tilde).join("\n"))}">${used.length ? esc(fmtNum(used.length)) + " output base" + (used.length === 1 ? "" : "s") : b.in_use ? "in use" : "unused"}</td>
+      <td class="num">${bzSize(b)}</td>
+      <td class="muted" title="${b.last_used ? esc(new Date(b.last_used * 1000).toLocaleString()) : ""}">${esc(ago(b.last_used))}</td>
+      <td>${bzActs(b.path, b.actions, baseName(b.path))}</td></tr>`;
+    }).join("") + `</tbody></table></div>`;
+}
+const BZ_CACHES = [
+  ["downloads", "bazel_prune_repo_cache", "Download cache",
+   "content_addressable — downloaded archives; Bazel never garbage-collects these"],
+  ["contents", "bazel_prune_repo_contents", "Repo contents cache",
+   "contents — hard-linked into the output bases’ external/; Bazel trims it itself (--repo_contents_cache_gc_max_age)"],
+];
+function bzRepoCache(e) {
+  const rc = e.repo_cache;
+  if (!rc) return "";
+  const acts = rc.actions || [];
+  let rowsHtml = "";
+  for (const [key, aid, name, note] of BZ_CACHES) {
+    const st = rc[key];
+    if (!st) continue;
+    rowsHtml += `<tr>
+      <td><div class="name"><div class="n1"><span class="t">${esc(name)}</span></div><div class="reason" title="${esc(st.path)}">${esc(note)}</div></div></td>
+      <td class="num">${esc(fmtNum(st.entries))}</td>
+      <td class="num"${st.estimated ? ' title="extrapolated from a sample of the entries"' : ""}>${st.estimated ? "~" : ""}${esc(fmtSize(st.size))}</td>
+      <td class="num" title="Entries not touched for ${esc(st.max_age_days)} days — this is what a prune frees">${esc(fmtNum(st.old_entries))}<div class="faint">${st.old_estimated ? "~" : ""}${esc(fmtSize(st.old_size))} · ${esc(st.max_age_days)} d</div></td>
+      <td>${bzActs(st.path, acts.filter((d) => d.id === aid), name)}</td></tr>`;
+  }
+  if (!rowsHtml) return "";
+  return `<h3>Repository cache <span class="muted mono">${esc(tilde(rc.path))}</span> <span class="muted">· ${bzSize(rc)}</span></h3>
+    <div class="tablewrap"><table><thead><tr><th>Cache</th><th class="num">Entries</th><th class="num">Size</th><th class="num">Older than cutoff</th><th>Cleanup</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+}
+function bzDiskCaches(e) {
+  const dcs = e.disk_caches || [];
+  if (!dcs.length) return "";
+  return `<h3>Disk cache <span class="muted">· read-only</span></h3>` + dcs.map((dc) => `<div class="bzinfo">
+    <b class="mono" title="${esc(dc.path)}">${esc(tilde(dc.path))}</b><b>${bzSize(dc)}</b>
+    <span class="sub">${dc.gc ? "Bazel’s own garbage collection has run here (gc/)" : "Bazel trims this cache itself when --experimental_disk_cache_gc_max_size / _max_age is set"} — LibraryLens offers no action.</span></div>`).join("");
+}
+function bzCard(e) {
+  const bs = e.output_bases || [];
+  const cnt = (s) => bs.filter((b) => b.state === s).length;
+  const srv = e.servers || [];
+  const tile = (lbl, val, sub, cls) => `<div class="tile"><div class="lbl">${esc(lbl)}</div><div class="val ${cls || ""}">${val}</div>${sub ? `<div class="sub">${sub}</div>` : ""}</div>`;
+  const sub = [["workspace gone", cnt("dead")], ["stale", cnt("stale")], ["running", cnt("running")]]
+    .filter((x) => x[1]).map((x) => x[1] + " " + x[0]).join(" · ");
+  return `<div class="card">
+    <h2><button type="button" class="link" data-loc="${esc(e.path)}" title="Show this folder in the Folders tab">${esc(tilde(e.path))}</button>
+      <span class="muted">· ${bzSize(e)}${e.root ? " · in " + esc(e.root) : ""}</span></h2>
+    <div class="tiles">
+      ${tile("Output bases", esc(fmtNum(bs.length)), esc(sub))}
+      ${tile("Install bases", esc(fmtNum((e.install_bases || []).length)), "")}
+      ${tile("Reclaimable now", esc(fmtSize(e.reclaimable || 0)), e.reclaimable_estimated ? "plus up to ~" + esc(fmtSize(e.reclaimable_estimated)) + " estimated" : "", "green")}
+      ${tile("Bazel servers", esc(fmtNum(srv.length)), srv.length ? esc(srv.map((s) => "pid " + s.pid).join(", ")) : "none running")}
+    </div>
+    ${bzBases(e)}${bzInstalls(e)}${bzRepoCache(e)}${bzDiskCaches(e)}</div>`;
+}
+function renderBazel(m) {
+  const list = DATA.bazel || [];
+  const total = list.reduce((s, e) => s + (e.size || 0), 0);
+  const rec = list.reduce((s, e) => s + (e.reclaimable || 0), 0);
+  const recEst = list.reduce((s, e) => s + (e.reclaimable_estimated || 0), 0);
+  const info = list.length ? `${list.length} output_user_root${list.length > 1 ? "s" : ""} · ${fmtSize(total)}` +
+    (rec || recEst ? ` · ${fmtSize(rec)}${recEst ? " + up to ~" + fmtSize(recEst) : ""} reclaimable now` : "") : "";
+  m.innerHTML = tabsHtml() + `<div class="toolbar"><div class="crumbs"><span class="here">Bazel</span><span class="muted" style="margin-left:8px">${esc(info)}</span></div></div>
+    <div id="bazelwrap"></div><div class="jobs" id="jobs"></div>`;
+  renderJobs();   // fills #jobs and renders the cards with the current job state (see renderJobs)
+}
+function renderBazelBody() {
+  const el = $("#bazelwrap");
+  if (!el) return;
+  BZ = [];
+  const list = DATA.bazel || [];
+  const err = DATA.bazel_error ? `<div class="card"><h2>Bazel detection failed</h2><div class="muted">${esc(DATA.bazel_error)}</div></div>` : "";
+  if (!list.length) {
+    el.innerHTML = err + `<div class="card"><h2>No Bazel output found</h2>
+      <div class="muted">Nothing that looks like a Bazel <span class="mono">output_user_root</span> or disk cache was found in this scan.
+      Output bases, install bases and the repository cache appear here after a full scan.</div></div>`;
+    return;
+  }
+  el.innerHTML = err + list.map(bzCard).join("");
+}
+
 function renderJobs() {
   const el = $("#jobs");
   if (!el) return;
   if (view === "git") {
     // refresh the action buttons' running/disabled state without losing scroll position
     const tw = $("#tablewrap"); if (tw && DATA && rows.length && rows[0].git) { const s = $("#main").scrollTop; renderGitTable(); $("#main").scrollTop = s; }
+  } else if (view === "bazel" && $("#bazelwrap")) {
+    const s = $("#main").scrollTop; renderBazelBody(); $("#main").scrollTop = s;
   }
   if (!JOBS.length) { el.innerHTML = ""; return; }
   el.innerHTML = `<h3 style="margin:0 0 8px;font-size:13px">Actions</h3>` + JOBS.slice(0, 10).map((j) => {
@@ -1333,22 +1487,59 @@ function openChooser(path, descs, title) {
     `<div class="btns"><button type="button" id="m-cancel">Close</button></div>`, state);
   $("#modal").querySelectorAll("[data-choose]").forEach((b) => b.onclick = () => openAction(path, descs[+b.dataset.choose], title));
 }
-function openAction(path, d, title) {
+function isBazelAction(d) { return !!(d && String(d.id || "").startsWith("bazel_")); }
+function previewNote(prev) {
+  // one line of what the dry run actually counted, from actions' details
+  const det = (prev && prev.details) || {};
+  const bits = [];
+  if (det.old_entries != null) bits.push(fmtNum(det.old_entries) + " entr" + (det.old_entries === 1 ? "y" : "ies") +
+    (det.max_age_days != null ? " older than " + det.max_age_days + " days" : "") +
+    (det.entries != null ? " of " + fmtNum(det.entries) : ""));
+  if (det.files != null) bits.push(fmtNum(det.files) + " file" + (det.files === 1 ? "" : "s"));
+  if (det.error_count) bits.push(det.error_count + " unreadable");
+  if (det.estimated) bits.push("extrapolated — the preview ran out of time");
+  if (det.stopped) bits.push("stopped: " + det.stopped);
+  return bits.join(" · ");
+}
+// `prev`: the dry-run result of POST /api/action {"preview": true}, when the caller measured first
+function openAction(path, d, title, prev) {
   const state = { type: "action", path, d, busy: false };
+  const blocked = d.blocked || (prev && prev.blocked) || null;
   const needAck = d.safety === "caution";
-  state.ready = () => !d.blocked && !state.busy && (!needAck || !!($("#m-ack") && $("#m-ack").checked));
+  state.ready = () => !blocked && !state.busy && !(prev && !prev.ok) && (!needAck || !!($("#m-ack") && $("#m-ack").checked));
   state.ok = () => doAction(state);
+  const note = prev ? previewNote(prev) : "";
   showModal(`<h2 id="m-title">${esc(d.label || d.id)}</h2>
-    <dl><dt>Repository</dt><dd class="mono">${esc(tilde(path))}</dd>
+    <dl><dt>${isBazelAction(d) ? "Path" : "Repository"}</dt><dd class="mono">${esc(tilde(path))}</dd>
     <dt>Frees</dt><dd><b>${d.frees ? (d.frees_estimated ? "up to ~" : "~") + esc(fmtSize(d.frees)) : "little or nothing"}</b>${d.frees_estimated ? ' <span class="muted">(estimate)</span>' : ""}</dd>
+    ${prev && prev.ok ? `<dt>Measured</dt><dd><b>${esc(fmtSize(prev.freed))}</b> would really be freed${note ? ` <span class="muted">· ${esc(note)}</span>` : ""}</dd>` : ""}
     ${d.needs_free != null ? `<dt>Needs</dt><dd>${esc(fmtSize(d.needs_free))} free while running${d.free != null ? ` · <span class="${d.free < d.needs_free ? "" : "muted"}">${esc(fmtSize(d.free))} free now</span>` : ""}</dd>` : ""}
     <dt>Safety</dt><dd>${d.safety ? `<span class="pill ${esc(d.safety)}">${esc(d.safety)}</span>` : "—"}</dd>
-    <dt>Runs</dt><dd>${d.background ? "in the background — live output appears in the Git repos tab" : "immediately"}</dd></dl>
+    <dt>Runs</dt><dd>${d.background ? "in the background — live output appears in the " + (isBazelAction(d) ? "Bazel" : "Git repos") + " tab" : "immediately"}</dd></dl>
     ${d.confirm ? `<div class="confirm">${esc(d.confirm)}</div>` : ""}
-    ${d.blocked ? `<div class="err">Blocked: ${esc(d.blocked)}</div>` : needAck ? `<label class="confirm"><input type="checkbox" id="m-ack"> I understand what this does.</label>` : ""}
+    ${blocked ? `<div class="err">Blocked: ${esc(blocked)}</div>` : prev && !prev.ok ? `<div class="err">${esc(prev.error || "the preview found a reason not to run this")}</div>`
+      : needAck ? `<label class="confirm"><input type="checkbox" id="m-ack"> I understand what this does.</label>` : ""}
     <div class="err" id="m-err"></div>
     <div class="note">This is not Move to Trash: the space is freed directly. LibraryLens re-checks everything before running and rescans the affected location afterwards.</div>
     <div class="btns"><button type="button" id="m-cancel">Cancel</button><button type="button" id="m-ok" class="primary">${d.background ? "Start" : "Run"}</button></div>`, state);
+}
+// Bazel: measure first (server-side dry run), then show the confirmation with the real numbers.
+async function openActionWithPreview(path, d, title) {
+  const state = { type: "preview", busy: true, ready: () => false, ok: () => {} };
+  showModal(`<h2 id="m-title">${esc(d.label || d.id)}</h2>
+    <dl><dt>Path</dt><dd class="mono">${esc(tilde(d.path || path))}</dd></dl>
+    <div class="confirm"><span class="spin" style="display:inline-block;vertical-align:-2px"></span>
+      Checking and measuring what this would free… Nothing is deleted yet.</div>
+    <div class="err" id="m-err"></div>
+    <div class="btns"><button type="button" id="m-cancel">Cancel</button></div>`, state);
+  const j = await api("POST", "/api/action", { path: d.path || path, action: d.id, preview: true });
+  if (modalState !== state) return;   // the modal was closed or replaced meanwhile
+  if (j._status !== 200) {
+    state.busy = false;
+    $("#m-err").textContent = j.error || "The preview failed.";
+    return;
+  }
+  openAction(d.path || path, d, title, j);
 }
 async function doAction(s) {
   if (!s.ready()) return;
@@ -1364,7 +1555,7 @@ async function doAction(s) {
   closeModal();
   if (j.background) {
     toast(`${s.d.label || s.d.id} started — output below.`);
-    view = "git"; renderMain(); renderSidebar();
+    view = isBazelAction(s.d) ? "bazel" : "git"; renderMain(); renderSidebar();
     pollJobs();
   } else {
     toast(`${s.d.label || s.d.id}: done${j.freed ? " — freed " + fmtSize(j.freed) : ""}.${j.warning ? " " + j.warning : ""}`);
@@ -1378,7 +1569,9 @@ document.addEventListener("click", (e) => {
   const go = t.closest("[data-go]");
   if (go) { view = go.dataset.go; renderMain(); renderSidebar(); return; }
   const vb = t.closest("[data-view]");
-  if (vb) { view = vb.dataset.view; showAll = false; if (view === "disk") loadDisk(); if (view === "git") pollJobs(); renderMain(); renderSidebar(); return; }
+  if (vb) { view = vb.dataset.view; showAll = false; if (view === "disk") loadDisk(); if (view === "git" || view === "bazel") pollJobs(); renderMain(); renderSidebar(); return; }
+  const bz = t.closest("[data-bz]");
+  if (bz) { const it = BZ[+bz.dataset.bz]; if (it) openActionWithPreview(it.path, it.d, it.title); return; }
   const sb = t.closest("#sidebar [data-root]");
   if (sb) {
     const i = sb.dataset.root;
