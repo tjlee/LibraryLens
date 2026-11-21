@@ -73,10 +73,13 @@ running; quit the app first.
   - *Delete leftover fetch temp files*: permanently deletes `tmp_pack_*` and similar leftovers of
     interrupted fetches in `objects/pack`. Git never uses them, and moving them to the Trash would
     free nothing. Files newer than 10 minutes or still open are skipped.
-  - *Prune missing worktrees*: runs `git worktree prune`. Blocked while any worktree is on a
-    disconnected drive, because git would prune that one too.
+  - *Prune missing worktrees*: runs `git worktree prune`. Blocked while any worktree is out of
+    reach right now, because git would prune that one too: on a disconnected drive or network
+    share, under an empty mount point (such as an sshfs share under `~/mnt` that isn't mounted), or
+    in a place LibraryLens can't read. Connect it first, or protect it with `git worktree lock`.
   - *Run git gc*: repacks the repository in the background with live output. Blocked while a fetch
-    or gc is running, or if there isn't enough free space for it.
+    or gc is running, or if there isn't enough free space for it. Unlike a plain `git gc`, it never
+    prunes worktrees; only *Prune missing worktrees*, with its checks, does that.
 
 After Move to Trash the view updates right away. After a git action, the affected location is also
 rescanned in the background.
