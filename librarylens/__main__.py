@@ -68,8 +68,11 @@ def print_report(result: dict, top: int) -> None:
     if repos:
         print("\nGit repositories:")
         for g in repos[:10]:
-            print(f"  {human(g.get('size', 0)):>10}  {g.get('path')}   packs {g.get('packs', '?')}, "
-                  f"garbage {human(g.get('garbage_size', 0))}, "
+            promisor = ((", promisor %d%s" % (g["promisor_packs"],
+                                              " (not repacked)" if g.get("promisor_overdue") else ""))
+                        if g.get("promisor_packs") else "")
+            print(f"  {human(g.get('size', 0)):>10}  {g.get('path')}   packs {g.get('packs', '?')}"
+                  f"{promisor}, garbage {human(g.get('garbage_size', 0))}, "
                   f"prunable worktrees {len(g.get('prunable_worktrees') or [])}")
 
     big = result.get("big_files") or []

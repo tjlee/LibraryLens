@@ -149,6 +149,9 @@ ERROR_NOTE = "partially unreadable (grant Full Disk Access)"
 PERSONAL_NOTE = "move to an external drive instead"
 GIT_NOTE = "don't move it to the Trash — use the git actions"
 GIT_PART_NOTE = "do not delete by hand — use the git actions on the .git folder"
+# a partial clone never repacked: the count of promisor packs, not their size, is the problem
+GIT_PROMISOR_NOTE = ("partial clone never repacked — 'Run git gc' merges the promisor packs "
+                     "into one; don't move it to the Trash")
 BAZEL_NOTE = "don't move it to the Trash — use the Bazel actions"
 BAZEL_PART_NOTE = "do not delete by hand — use the Bazel actions on the folder above"
 BAZEL_ROOT_NOTE = "top-level Bazel folder — clean the individual output bases and caches inside it"
@@ -506,6 +509,9 @@ def kind_rules(node: Node, kind: str, knode: Node, app: Optional[dict], stale: b
         garbage = int(kdet.get("garbage_size") or 0)
         if garbage:
             clauses.append(f"{human(garbage)} of temp files from failed fetches")
+        if kdet.get("promisor_overdue"):
+            clauses.append("%d promisor packs (every lookup of a missing object walks them all)"
+                           % int(kdet.get("promisor_packs") or 0))
         prunable = kdet.get("prunable_worktrees") or []
         if prunable:
             clauses.append(_plural(len(prunable), "prunable worktree"))
@@ -513,7 +519,8 @@ def kind_rules(node: Node, kind: str, knode: Node, app: Optional[dict], stale: b
             clauses.append("git gc is running — wait until it finishes")
         elif kdet.get("fetch_running"):
             clauses.append("a git fetch is running — wait until it finishes")
-        note = action_note(node, GIT_NOTE)
+        # with a promisor pile the point is not the freed bytes action_note would advertise
+        note = GIT_PROMISOR_NOTE if kdet.get("promisor_overdue") else action_note(node, GIT_NOTE)
         return "danger", f"{what[0].upper()}{what[1:]} of {repo}", clauses, note, False
 
     if kind in BAZEL_KINDS:

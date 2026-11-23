@@ -490,6 +490,41 @@ class GcTest(Base):
         self.assertTrue(res["ok"], res)
         self.assertTrue(os.path.isdir(admin))
 
+    def test_promisor_packs_counted_and_named_in_the_confirm(self) -> None:
+        # a partial clone: one .promisor marker per lazily fetched pack. Nothing but a repack merges
+        # them, and their number is what every lookup of a missing object has to walk.
+        gd = make_repo(self.root)
+        pack = os.path.join(gd, "objects", "pack")
+        plain = actions.list_pack_dir(gd)
+        self.assertEqual(plain["promisor_packs"], 0)
+        self.assertFalse(plain["partial_clone"] or plain["promisor_overdue"])
+
+        def add(i: int) -> None:
+            h = "%040x" % i
+            put(os.path.join(pack, "pack-%s.pack" % h), 1000)
+            put(os.path.join(pack, "pack-%s.idx" % h), 100)
+            put(os.path.join(pack, "pack-%s.promisor" % h), 0)
+
+        for i in range(actions.PROMISOR_PACK_LIMIT - 1):
+            add(i)
+        few = actions.list_pack_dir(gd)
+        self.assertEqual(few["promisor_packs"], actions.PROMISOR_PACK_LIMIT - 1)
+        self.assertEqual(few["packs"], plain["packs"] + actions.PROMISOR_PACK_LIMIT - 1)
+        self.assertTrue(few["partial_clone"])
+        self.assertFalse(few["promisor_overdue"])          # still under git's own gc.autoPackLimit
+        node = {"kind": "git_dir", "path": gd, "details": dict(few, git_dir=gd, loose_count=0)}
+        self.assertNotIn("promisor", [a for a in actions.available(node)
+                                      if a["id"] == "git_gc"][0]["confirm"])
+
+        add(actions.PROMISOR_PACK_LIMIT)
+        many = actions.list_pack_dir(gd)
+        self.assertEqual(many["promisor_packs"], actions.PROMISOR_PACK_LIMIT)
+        self.assertTrue(many["promisor_overdue"])
+        node = {"kind": "git_dir", "path": gd, "details": dict(many, git_dir=gd, loose_count=0)}
+        gc = [a for a in actions.available(node) if a["id"] == "git_gc"][0]
+        self.assertIn("partial clone with %d promisor packs" % actions.PROMISOR_PACK_LIMIT,
+                      gc["confirm"])
+
     def test_gc_blocked_while_running(self) -> None:
         gd = make_repo(self.root, packs=2)
         with open(os.path.join(gd, "gc.pid"), "w") as fh:

@@ -1184,11 +1184,13 @@ function gitRowHtml(r, i) {
   const gfiles = g.garbage_files || [];
   const gcount = g.garbage_count != null ? g.garbage_count : gfiles.length;
   const run = (g.gc_running ? `<span class="badge run">gc running</span>` : "") + (g.fetch_running ? `<span class="badge run">fetch running</span>` : "");
+  // a partial clone that was never repacked: the pack count is the problem, not the bytes
+  const promisor = g.promisor_overdue ? `<span class="badge" style="color:var(--caution)" title="${esc(fmtNum(g.promisor_packs) + " promisor packs. Every lazy fetch of a partial clone writes one more and only a repack merges them, so any lookup of an object that is not here walks all of them.")}">not repacked</span>` : "";
   const job = JOBS.find((j) => j.state === "running" && (j.path === r.apath || j.path === g.path));
   let h = `<tr data-i="${i}" class="drill" tabindex="0">
-    <td><div class="name"><div class="n1"><span class="ico">⎇</span><span class="t" title="${esc(tilde(g.path))}">${esc(baseName(g.path))}</span>${g.bare ? '<span class="badge">bare</span>' : ""}${run}${job ? `<span class="badge run">${esc(job.label || job.action)} running</span>` : ""}</div><div class="reason mono">${esc(tilde(g.path))}</div></div></td>
+    <td><div class="name"><div class="n1"><span class="ico">⎇</span><span class="t" title="${esc(tilde(g.path))}">${esc(baseName(g.path))}</span>${g.bare ? '<span class="badge">bare</span>' : ""}${promisor}${run}${job ? `<span class="badge run">${esc(job.label || job.action)} running</span>` : ""}</div><div class="reason mono">${esc(tilde(g.path))}</div></div></td>
     <td class="num"><b>${esc(fmtSize(g.size))}</b></td>
-    <td class="num">${esc(fmtNum(g.packs))}${g.pack_size != null ? `<div class="faint">${esc(fmtSize(g.pack_size))}</div>` : ""}</td>
+    <td class="num">${esc(fmtNum(g.packs))}${g.pack_size != null ? `<div class="faint">${esc(fmtSize(g.pack_size))}</div>` : ""}${g.promisor_packs ? `<div class="faint"${g.promisor_overdue ? ' style="color:var(--caution)"' : ""}>${esc(fmtNum(g.promisor_packs))} promisor</div>` : ""}</td>
     <td class="num">${esc(fmtSize(g.largest_pack))}</td>
     <td class="num" title="${esc((g.garbage_old_files != null ? fmtNum(g.garbage_old_files) + " file(s), " + fmtSize(g.garbage_old_size || 0) + " older than 10 min (deletable now)\n" : "") + gfiles.slice(0, 30).join("\n") + (gfiles.length > 30 ? "\n…" : ""))}">${g.garbage_size ? `<b style="color:var(--caution)">${esc(fmtSize(g.garbage_size))}</b>` : esc(fmtSize(g.garbage_size || 0))}<div class="faint">${esc(fmtNum(gcount))} file${gcount === 1 ? "" : "s"}</div></td>
     <td class="num"${g.loose_estimated ? ' title="estimated from a sample"' : ""}>${g.loose_estimated && g.loose_size != null ? "~" : ""}${esc(fmtSize(g.loose_size))}<div class="faint">${esc(fmtNum(g.loose_count))}</div></td>

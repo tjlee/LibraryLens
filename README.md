@@ -43,7 +43,7 @@ Bazel, Docker, Applications & System and Other. **⟳ Rescan** rescans a single 
 | **Disk** | A stacked bar of the whole APFS container: system volumes, each group of locations, *Unaccounted* and free space. Lists the volumes and local snapshots, and explains what *Unaccounted* covers (other users' homes, snapshots, purgeable space, unreadable folders). |
 | **Folders** | Drill down into any location. Each row shows size, owning app, flags, a safety rating and a one-line reason (click **why?**). Folders scanned as a separate location appear as links to it. |
 | **Big files** | The largest single files (500 MB and up) anywhere in the scan, with **Reveal** and **Move to Trash**. |
-| **Git repos** | Every repository found, with `.git` size, packs, leftover temp files ("garbage"), loose objects, prunable worktrees and last commit, plus the git cleanup actions. |
+| **Git repos** | Every repository found, with `.git` size, packs, leftover temp files ("garbage"), loose objects, prunable worktrees and last commit, plus the git cleanup actions. A partial clone that has piled up promisor packs is marked *not repacked* — see below. |
 | **Candidates** | The top suggestions for reclaiming space: trash candidates and git actions, largest first. |
 
 ### Safety ratings and flags
@@ -80,6 +80,13 @@ running; quit the app first.
   - *Run git gc*: repacks the repository in the background with live output. Blocked while a fetch
     or gc is running, or if there isn't enough free space for it. Unlike a plain `git gc`, it never
     prunes worktrees; only *Prune missing worktrees*, with its checks, does that.
+
+  A partial clone (`--filter=blob:none`) gets one `.promisor` pack per lazy fetch, and only a repack
+  merges them. Past 50 of them — git's own `gc.autoPackLimit` — the repository is flagged *not
+  repacked*, because from then on every lookup of an object that isn't there makes git enumerate
+  every object in all of those packs: one `git rev-parse` of a missing commit can burn a core and
+  tens of GB of memory for an hour. Only the count is measured, from the file names; LibraryLens
+  never asks git for an object. *Run git gc* is the fix — it merges them into a single promisor pack.
 
 After Move to Trash the view updates right away. After a git action, the affected location is also
 rescanned in the background.

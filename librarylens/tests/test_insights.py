@@ -686,6 +686,30 @@ class InsightsV2Test(unittest.TestCase):
         self.assertEqual(r["summary"]["top_candidates"], [])
         self.assertEqual(r["summary"]["trash_reclaimable"], 0)
 
+    def test_partial_clone_never_repacked(self) -> None:
+        # the number of promisor packs, not their size, is what hurts, so say what it costs and
+        # point at gc instead of the temp-file action that would otherwise win on freed bytes
+        def built(promisor: int, overdue: bool) -> dict:
+            gd = f"{U}/.git"
+            det = dict(git_details(), promisor_packs=promisor, promisor_overdue=overdue)
+            return {"roots": [root("Home", "home", n(U, 400 * G, kind="project",
+                                                     details={"git_dir": gd}, children=[
+                n(gd, 394 * G, kind="git_dir", details=det, actions=git_actions())]))]}
+
+        few = built(49, False)
+        insights.annotate(few, stale_days=90, now=NOW)
+        under = find(few, f"{U}/.git")["reason"]
+        self.assertNotIn("promisor", under)
+        self.assertIn("'Delete 73 leftover fetch temp files' frees 177 GB", under)
+
+        many = built(779, True)
+        insights.annotate(many, stale_days=90, now=NOW)
+        over = find(many, f"{U}/.git")["reason"]
+        self.assertIn("779 promisor packs (every lookup of a missing object walks them all)", over)
+        self.assertIn("'Run git gc' merges the promisor packs into one", over)
+        self.assertNotIn("frees 177 GB", over)      # freeing bytes is not what this one is about
+        self.assertEqual(find(many, f"{U}/.git")["safety"], "danger")
+
     def test_applications_and_system(self) -> None:
         slack = self.f("/Applications/Slack.app")
         self.assertEqual(slack["safety"], "danger")

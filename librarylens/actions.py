@@ -33,6 +33,7 @@ BAZEL_ACTION_IDS = ("bazel_delete_output_base", "bazel_delete_install_base",
 ACTION_IDS = GIT_ACTION_IDS + BAZEL_ACTION_IDS
 
 TEMP_MIN_AGE_S = 10 * 60          # temp pack files younger than this may still be written
+PROMISOR_PACK_LIMIT = 50          # git's own gc.autoPackLimit default: more than this wants a repack
 LOCK_FRESH_S = 10 * 60            # a *.lock newer than this means a git command is probably running
 GC_PID_STALE_S = 12 * 3600        # git itself ignores gc.pid older than 12 h
 GC_SPACE_FACTOR = 1.2
@@ -149,9 +150,14 @@ def worktree_of(git_dir: str) -> str:
 
 
 def list_pack_dir(git_dir: str, now: Optional[float] = None) -> dict:
-    """Summarise objects/pack: real packs and temp garbage (lstat only, symlinks ignored)."""
+    """Summarise objects/pack: real packs and temp garbage (lstat only, symlinks ignored).
+
+    A ``.promisor`` file marks a pack fetched from a partial clone's promisor remote. Every lazy
+    fetch writes one more, and nothing but a repack merges them, so their count matters on its own,
+    apart from their size: it is what every lookup of a missing object has to walk."""
     now = time.time() if now is None else now
-    out = {"pack_size": 0, "packs": 0, "largest_pack": 0, "pack_sizes": [],
+    out = {"pack_size": 0, "packs": 0, "promisor_packs": 0, "partial_clone": False,
+           "promisor_overdue": False, "largest_pack": 0, "pack_sizes": [],
            "garbage_size": 0, "garbage_files": [], "garbage_old_size": 0, "garbage_old_files": 0,
            "garbage_newest_mtime": None, "pack_dir_error": None}
     pack_dir = os.path.join(git_dir, "objects", "pack")
@@ -174,12 +180,17 @@ def list_pack_dir(git_dir: str, now: Optional[float] = None) -> dict:
             m = PACK_RE.match(name)
             if m:
                 out["pack_size"] += size
-                if m.group(1) == "pack":
+                ext = m.group(1)
+                if ext == "pack":
                     out["packs"] += 1
                     out["pack_sizes"].append(size)
                     out["largest_pack"] = max(out["largest_pack"], size)
+                elif ext == "promisor":
+                    out["promisor_packs"] += 1
             elif GARBAGE_RE.match(name):
                 garbage.append((name, size, st.st_mtime))
+    out["partial_clone"] = out["promisor_packs"] > 0
+    out["promisor_overdue"] = out["promisor_packs"] >= PROMISOR_PACK_LIMIT
     garbage.sort(key=lambda g: -g[1])
     out["garbage_files"] = [g[0] for g in garbage]
     out["garbage_size"] = sum(g[1] for g in garbage)
@@ -1153,16 +1164,20 @@ def available(node: dict) -> List[dict]:
         need, free = gc_space(d, path)
         blocked = running or _gc_space_reason(need, free, d)
         frees = int(d.get("duplicate_pack_size") or 0) + int((d.get("loose_size") or 0) * 0.5)
+        # a partial clone's promisor packs are repacked into one promisor pack, which is the only
+        # thing that makes a lookup of a missing object cheap again
+        promisor_note = ("This is a partial clone with %d promisor packs, which gc merges into one. "
+                         % int(d.get("promisor_packs") or 0)) if d.get("promisor_overdue") else ""
         acts.append({
             "id": "git_gc", "path": path,
             "label": "Run git gc (%d packs%s)" % (packs, ", %d loose objects" % loose if loose else ""),
             "frees": frees, "frees_estimated": True, "safety": "caution", "blocked": blocked,
             "background": True, "needs_free": need, "free": free,
             "confirm": ("Run `git gc` in %s? It repacks all objects into one pack and removes duplicates. "
-                        "On a repository this size (%s in packs) it can take a long time and use a lot of "
+                        "%sOn a repository this size (%s in packs) it can take a long time and use a lot of "
                         "CPU; it needs about %s of free space while it runs. Do not fetch in this "
-                        "repository meanwhile." % (worktree_of(path), human(d.get("pack_size")),
-                                                   human(need))),
+                        "repository meanwhile." % (worktree_of(path), promisor_note,
+                                                   human(d.get("pack_size")), human(need))),
         })
     return acts
 

@@ -240,6 +240,7 @@ Sets on nodes (tree nodes at the matching path, if present) and builds `result["
   (iCloud Drive), `~/Library/Mail`, `~/Library/Messages`. `downloads` = `~/Downloads`. `project` = repo
   work tree (parent of a `git_dir`).
 - `node["details"]`: kind-specific dict, e.g. git: `{"repo","pack_size","packs","largest_pack",
+  "promisor_packs","partial_clone": bool,"promisor_overdue": bool,
   "loose_size","loose_count","garbage_size","garbage_files": [names],"prunable_worktrees": [paths],
   "unreachable_worktrees": [paths],"worktrees": n,"gc_running": bool,"fetch_running": bool,"last_commit": epoch|None}` (read the
   filesystem directly: list `objects/pack`, `worktrees/*/gitdir` targets missing → prunable,
@@ -273,6 +274,7 @@ Actions:
   (git would prune it too).
 - `git_gc` — background `git -C <worktree> gc` with streamed progress; blocked if gc/fetch running or
   free space < largest pack × 1.2 (message says how much is needed and suggests deleting temp packs first).
+  In a partial clone (`promisor_overdue`) the confirm text also says how many promisor packs it merges.
 - `git_maintenance_off`? no. `docker_prune`? not now. Keep the list to the three above.
 
 ## Insights v2 (agent A)
@@ -283,6 +285,12 @@ Actions:
   stale_days (else not, "project is active"), except in installed software (`installed`/app-data
   categories, hidden home folders, `*.app` bundles), where the category rules apply; `git_dir` → danger for trash (use the git actions);
   `applications`/`system` categories → danger.
+- A `git_dir` with `promisor_overdue` (a partial clone with at least `actions.PROMISOR_PACK_LIMIT` = 50
+  promisor packs, git's own `gc.autoPackLimit` default) gets the clause
+  "N promisor packs (every lookup of a missing object walks them all)" and, instead of the usual
+  "best unblocked action" note, `GIT_PROMISOR_NOTE`, which points at `git gc`: here the cost is the
+  pack count (any missing object makes git enumerate every object in all of them), not the bytes a
+  bigger action would free.
 - Actions count toward reclaimable: `summary["actions_reclaimable"]` = sum of `frees` of unblocked
   actions; `summary["reclaimable"]` includes it (no overlap with trash candidates: a git_dir is never a
   trash candidate). `top_candidates` entries may carry `"action": {...}` instead of being trash items.
