@@ -159,6 +159,7 @@ tr.stub { cursor: pointer; }
 .badge.kind { border-color: transparent; color: var(--text); background: var(--panel2); }
 .badge.kind::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; background: var(--kc, var(--faint)); vertical-align: 0; }
 .k-git { --kc: var(--s-home); } .k-build { --kc: var(--s-dev); } .k-vm { --kc: var(--s-vm); } .k-personal { --kc: var(--s-personal); }
+.badge.ctype { color: var(--muted); font-style: italic; }
 .k-img { --kc: var(--s-apps); } .k-dl { --kc: var(--s-library); } .k-proj { --kc: var(--s-other); }
 .flag { font-size: 11px; padding: 0 7px; border-radius: 999px; color: #fff; white-space: nowrap; line-height: 17px; display: inline-block; margin: 1px 2px 1px 0; }
 .flag.orphaned { background: var(--f-orphaned); } .flag.old_version { background: var(--f-old_version); }
@@ -299,6 +300,14 @@ const KIND = {
   user_data: ["personal", "k-personal"], photos_library: ["Photos library", "k-personal"],
   ios_backup: ["iOS backup", "k-personal"], downloads: ["Downloads", "k-dl"],
 };
+// content types (insights CONTENT_TYPES): [badge label, explanation]
+const CTYPE = {
+  cache: ["cache", "Cache — the app rebuilds it on demand"],
+  log: ["logs", "Logs and crash reports — safe to delete"],
+  config: ["settings", "Settings / configuration — not rebuilt; deleting resets the app"],
+  plugin: ["plugins", "Plugins / extensions — reinstallable, but you picked them"],
+  distro: ["installed", "Installed toolchain, JDK or IDE — remove it with the tool that installed it"],
+};
 const PHASES = [["scan", "Scanning"], ["disk", "Reading disk layout"], ["apps", "Identifying apps"],
                 ["detect", "Finding git repos, build output, VMs"], ["insights", "Analysing"], ["save", "Saving"]];
 const LOCK_MSG = "partially unreadable — grant Full Disk Access to Terminal";
@@ -376,6 +385,13 @@ function kindBadge(k, extraTitle) {
   if (!k) return "";
   const d = KIND[k] || [k.replace(/_/g, " "), "k-proj"];
   return `<span class="badge kind ${d[1]}"${extraTitle ? ` title="${esc(extraTitle)}"` : ""}>${esc(d[0])}</span>`;
+}
+// content-type badge where the type starts (differs from the parent's)
+function ctypeBadge(n, parent) {
+  const t = n && !n.synthetic && n.content_type;
+  if (!t || (parent && parent.content_type === t)) return "";
+  const d = CTYPE[t] || [t, t];
+  return `<span class="badge ctype" title="${esc(d[1])}">${esc(d[0])}</span>`;
 }
 function unblockedFrees(acts) { return (acts || []).reduce((s, a) => s + (a && !a.blocked && !a.frees_estimated && a.frees > 0 ? a.frees : 0), 0); }
 function freesTxt(d) {
@@ -693,7 +709,8 @@ function matches(n, app) {
   const q = filterText.toLowerCase();
   return (n.name || "").toLowerCase().includes(q) || (n.label || "").toLowerCase().includes(q) ||
          (app && (app.name || "").toLowerCase().includes(q)) || (n.app && (n.app.name || "").toLowerCase().includes(q)) ||
-         (n.kind && (KIND[n.kind] ? KIND[n.kind][0] : n.kind).toLowerCase().includes(q));
+         (n.kind && (KIND[n.kind] ? KIND[n.kind][0] : n.kind).toLowerCase().includes(q)) ||
+         (n.content_type && (n.content_type + " " + (CTYPE[n.content_type] || [""])[0]).toLowerCase().includes(q));
 }
 
 // ---------- disk tab ----------
@@ -770,6 +787,9 @@ function renderDisk(m) {
       return `<li><button type="button" data-seg="${i}" class="${diskSel === s.key ? "sel" : ""}"><span class="sw${s.g === "unaccounted" ? " hatch" : ""}${s.g === "free" ? " free" : ""}" style="--sc:var(${st[0]})"></span><span>${esc(s.label)}</span><span class="v">${esc(fmtSize(s.size))}</span><span class="p">${esc(fmtPct(s.size / segTotal * 100))}</span></button></li>`;
     }).join("") + `</ul>`;
     if (!native) h += `<p class="muted" style="margin:10px 0 0">Approximate breakdown from the scanned locations — run <b>Rescan all</b> for the full disk breakdown.</p>`;
+    const bt = sm.by_content_type || {};
+    const bts = Object.keys(CTYPE).filter((t) => bt[t] > 0);
+    if (bts.length) h += `<p class="muted" style="margin:10px 0 0;font-size:12px">By content: ` + bts.map((t) => `<span title="${esc(CTYPE[t][1])}">${esc(CTYPE[t][0])} <b>${esc(fmtSize(bt[t]))}</b></span>`).join(" · ") + `</p>`;
     h += `<p class="faint" style="margin:8px 0 0;font-size:11.5px">Click an area to see what is in it.</p>`;
     const sel = segs.find((s) => s.key === diskSel);
     if (sel) h += segDetail(sel);
@@ -1057,7 +1077,7 @@ function rowHtml(r, i, parentSize) {
     else if (!r.action) acts += `<button type="button" class="small" data-act="trash"${block ? ` disabled title="${esc(block)}"` : ` title="Move to Trash…"`}>Move to Trash</button>`;
   }
   return `<tr data-i="${i}" class="${syn ? "syn" : ""}${drill ? " drill" : ""}"${syn ? "" : ' tabindex="0"'}>
-    <td><div class="name"><div class="n1"><span class="ico">${icon}</span><span class="t" title="${esc(tilde(n.path))}">${esc(nm)}</span>${lock}${rootBadge}${kindBadge(n.kind)}${drill ? '<span class="faint">›</span>' : ""}</div>${where}${n.reason ? `<div class="reason" title="${esc(n.reason)}">${esc(n.reason)}</div>` : ""}</div></td>
+    <td><div class="name"><div class="n1"><span class="ico">${icon}</span><span class="t" title="${esc(tilde(n.path))}">${esc(nm)}</span>${lock}${rootBadge}${kindBadge(n.kind)}${ctypeBadge(n, r.chain && r.chain.length > 1 ? r.chain[r.chain.length - 2] : null)}${drill ? '<span class="faint">›</span>' : ""}</div>${where}${n.reason ? `<div class="reason" title="${esc(n.reason)}">${esc(n.reason)}</div>` : ""}</div></td>
     <td>${syn ? "" : appCell(n, r.eff)}</td>
     <td class="num sizecell">${esc(fmtSize(n.size))}${parentSize ? `<div class="sizebar"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}</td>
     <td class="num">${esc(fmtNum(n.files))}</td>
@@ -1457,6 +1477,7 @@ function openTrash(r) {
     ${inner.length ? `<dt>Includes</dt><dd>${inner.length} separately scanned location${inner.length > 1 ? "s" : ""}: ${inner.map((x) => esc(x.label) + " (" + esc(fmtSize(x.size)) + ")").join(", ")}</dd>` : ""}
     <dt>App</dt><dd>${appTxt}</dd>
     ${n.kind ? `<dt>Kind</dt><dd>${kindBadge(n.kind)}</dd>` : ""}
+    ${n.content_type ? `<dt>Holds</dt><dd>${esc((CTYPE[n.content_type] || [n.content_type, n.content_type])[1])}</dd>` : ""}
     <dt>Safety</dt><dd>${n.safety ? `<span class="pill ${esc(n.safety)}">${esc(n.safety)}</span>` : "not assessed"}</dd>
     ${n.reason ? `<dt>Why</dt><dd>${esc(n.reason)}</dd>` : ""}</dl>
     ${block ? `<div class="err">${esc(block)}</div>` : confirm}

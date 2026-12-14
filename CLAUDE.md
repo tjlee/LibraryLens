@@ -40,7 +40,7 @@ Data flows through one shared pipeline (`pipeline.run`), used by both the CLI an
 scanner.scan_all → disk.overview → resolver.annotate → detectors.annotate → insights.annotate → scanner.save_cache
 ```
 
-Each stage **mutates the ScanResult dict in place** and adds keys to nodes: `app`, then `kind`/`details`/`actions`, then `flags`/`safety`/`reason`, and finally `result["summary"]`. `pipeline.reannotate` re-runs the stages after the scan, without rescanning, once a trash or action has been applied. Progress is reported as plain strings, and stage boundaries are sent as `"phase:<name>"`.
+Each stage **mutates the ScanResult dict in place** and adds keys to nodes: `app`, then `kind`/`details`/`actions`, then `flags`/`safety`/`reason`/`content_type`, and finally `result["summary"]`. `pipeline.reannotate` re-runs the stages after the scan, without rescanning, once a trash or action has been applied. Progress is reported as plain strings, and stage boundaries are sent as `"phase:<name>"`.
 
 Module isolation matters. `scanner`, `resolver`, `insights`, `disk`, `trash` and `actions` import nothing from the package, so each one can be tested alone. The one exception is `detectors`, which imports `actions` (for `available()` and the read-only git helpers). Only `pipeline`, `server` and `__main__` wire modules together. `server` imports lazily through `App.mod(name)`, and tests inject stubs via `App(modules={...})`.
 
@@ -49,7 +49,7 @@ Key cross-module ideas:
 - **Sizes are allocated bytes** (`st_blocks*512`, hard links counted once). Symlinks are never followed and filesystem boundaries are never crossed. On macOS the scanner lists directories with `getattrlistbulk(2)` via ctypes, which releases the GIL so worker threads run in parallel. The fallback is `os.scandir`. Tests toggle `scanner._USE_BULK` to cover both paths.
 - **Partial rescans**: `scan_all(only=[labels], prev=result)` rescans those roots and copies the rest from `prev`. `cancel` (a `threading.Event`) raises `scanner.Cancelled`.
 - **App attribution** (`resolver.py`) works in a fixed order: JetBrains versioned folders, then `known_apps.json` entries (fnmatch globs, `descend`, install checks), then container plists, then bundle IDs, then name matching. Add new tools or caches to `known_apps.json` rather than to code.
-- **Safety rules** live in the tables at the top of `insights.py`. A detector `kind` is inherited down the tree, and the nearest one wins.
+- **Safety rules** live in the tables at the top of `insights.py`. A detector `kind` is inherited down the tree, and the nearest one wins. So is the `content_type` (cache/log/config/plugin/distro, as in jbdu): caches and logs found inside app data are rated like the Caches/Logs roots, while config, plugins and installed toolchains are never regenerable.
 - **Destructive operations re-validate everything at run time.** UI and descriptors are only advisory. `trash.validate` refuses `/`, `~`, `~/Library`, the Trash, scan roots themselves, anything outside the allowed roots, and anything containing `.git` or inside a bare repo (path checks are case-insensitive, like APFS). The server re-checks which apps are running right before a trash (`resolver` + `insights` on the live result), since `in_use` from the scan may be days old. `actions.run` allows only `git_delete_temp_packs`, `git_worktree_prune` and `git_gc`. Both append JSON lines to `~/.librarylens/actions.log`.
 
 ## Server / UI

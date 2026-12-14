@@ -41,6 +41,7 @@ Modules must not import each other except as listed below:
   "flags": ["orphaned" | "old_version" | "stale" | "regenerable", ...],
   "safety": "safe" | "caution" | "danger",
   "reason": "human readable one-liner explaining flags/safety",
+  "content_type": "cache" | "log" | "config" | "plugin" | "distro",   # insights; absent when unknown
 }
 ```
 Children smaller than `min_size` (default 1 MiB) are collapsed into one synthetic child
@@ -295,6 +296,28 @@ Actions:
   actions; `summary["reclaimable"]` includes it (no overlap with trash candidates: a git_dir is never a
   trash candidate). `top_candidates` entries may carry `"action": {...}` instead of being trash items.
 - `summary["by_kind"]`: bytes per detector kind (maximal nodes).
+
+## Content types (insights)
+`node["content_type"]` says what a folder holds, like jbdu's types: `cache`, `log`, `config` (settings),
+`plugin` (plugins/extensions), `distro` (installed toolchain, JDK or IDE). Set on every node where known
+and inherited down the tree; the nearest rule wins (tables at the top of `insights.py`):
+1. path suffixes (`PATH_CONTENT`): Toolbox `apps`, `~/Library/Java/JavaVirtualMachines`, `.jdks`,
+   `.rustup/toolchains`, `.nvm/versions`, `.pyenv/versions`, ... → `distro`; `~/.config` → `config`;
+2. a root (also a nested root reached through its parent) takes its category's type: `cache`/`dev_cache`/
+   `bazel` → `cache`, `logs` → `log`;
+3. inside `plugin`/`distro` the type never changes (folder names inside installed software mean nothing);
+4. folder names (`NAME_CONTENT`: `Cache`, `CachedData`, `logs`, `Crashpad`, `options`, `Preferences`,
+   `plugins`, `extensions`, ...) and versioned IDE config folders (`Application Support/JetBrains/
+   IntelliJIdea2026.3`) → only in app data (Application Support, containers, `~/Library`, hidden home
+   folders except credentials and the Trash), never in caches, user content, installed software,
+   `node_modules` or `*.app` bundles.
+
+Effects: a `cache`/`log` folder inside app data is rated with the `cache`/`logs` category rules (safe,
+`regenerable`, "Cache of X"; still bumped when the app runs; macOS components stay danger).
+`config`/`plugin`/`distro` are never `regenerable` and at least caution; `distro` says to remove it with
+the tool that installed it. `summary["by_content_type"]`: bytes per type, exclusive (a plugins folder
+inside an IDE config folder counts as `plugin` only; nested roots once), in `CONTENT_TYPES` order.
+`top_candidates` entries carry `"content_type"`.
 - `summary["unaccounted"]` = `disk.data_volume.used − summary.total` (≥ 0) when `result["disk"]` exists,
   plus `summary["disk_segments"]`: ordered list for the stacked bar:
   `[{"key","label","size"}]` — System volumes (non-Data APFS volumes), then by category groups

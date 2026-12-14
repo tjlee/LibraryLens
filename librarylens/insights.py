@@ -65,6 +65,47 @@ SELF_DATED_KINDS = frozenset({"vm", "build_output", "ios_backup"}) | BAZEL_KINDS
 SENSITIVE_DOTDIRS = frozenset({".aws", ".ssh", ".gnupg", ".azure", ".kube", ".docker", ".config",
                                ".password-store", ".gcloud", ".oci"})
 
+# Content types (``node["content_type"]``, like jbdu): what a folder holds, inherited down the tree;
+# the nearest rule wins. Caches and logs inside app data are rated like the Caches/Logs roots; config,
+# plugins and installed toolchains/IDEs are never "regenerable".
+CONTENT_TYPES: Tuple[str, ...] = ("cache", "log", "config", "plugin", "distro")
+CATEGORY_CONTENT: Dict[str, str] = {"cache": "cache", "logs": "log", "dev_cache": "cache", "bazel": "cache"}
+# Rule category for caches/logs found inside app data (their safety, subject and verdict).
+CONTENT_CATEGORY: Dict[str, str] = {"cache": "cache", "log": "logs"}
+KEEP_CONTENT = frozenset({"config", "plugin", "distro"})   # never regenerable, at least caution
+SOFTWARE_CONTENT = frozenset({"plugin", "distro"})         # folder names inside them mean nothing
+# Folder names (lower case) recognised in app data: Application Support, containers, ~/Library,
+# hidden home folders. Not in caches (everything there is cache), user content or installed software.
+NAME_CONTENT: Dict[str, str] = {
+    "cache": "cache", "caches": "cache", ".cache": "cache", "code cache": "cache", "gpucache": "cache",
+    "cacheddata": "cache", "cachedextensionvsixs": "cache", "cachedprofilesdata": "cache",
+    "cachestorage": "cache", "shadercache": "cache", "grshadercache": "cache", "graphitedawncache": "cache",
+    "dawncache": "cache", "dawngraphitecache": "cache", "dawnwebgpucache": "cache",
+    "component_crx_cache": "cache", "extensions_crx_cache": "cache",
+    "logs": "log", "log": "log", "crashpad": "log", "crashes": "log", "crash reports": "log",
+    "crashreports": "log", "diagnosticreports": "log",
+    "options": "config", "preferences": "config", "settings": "config", "keymaps": "config",
+    "codestyles": "config",
+    "plugins": "plugin", "extensions": "plugin",
+}
+# Path suffixes (lower case, matched on whole components) that win over names and inheritance.
+PATH_CONTENT: Tuple[Tuple[str, str], ...] = (
+    ("application support/jetbrains/toolbox/apps", "distro"),
+    ("library/java/javavirtualmachines", "distro"),
+    (".jdks", "distro"),
+    (".rustup/toolchains", "distro"),
+    (".nvm/versions", "distro"),
+    (".pyenv/versions", "distro"),
+    (".rbenv/versions", "distro"),
+    (".sdkman/candidates", "distro"),
+    (".asdf/installs", "distro"),
+    (".local/share/mise/installs", "distro"),
+    (".config", "config"),
+)
+# Versioned IDE config folders: Application Support/JetBrains/IntelliJIdea2026.3, Google/AndroidStudio2025.1
+_IDE_CONFIG_RE = re.compile(r"^[A-Za-z][A-Za-z-]*\d{4}\.\d+$")
+_IDE_CONFIG_PARENTS = frozenset({"jetbrains", "google"})
+
 # Subject phrase per category: (with app, without app). "{app}" is the app label.
 SUBJECTS: Dict[str, Tuple[str, str]] = {
     "cache": ("Cache of {app}", "Cache"),
@@ -161,6 +202,7 @@ BAZEL_GC_NOTE = "its garbage collector has already run"
 PROJECT_NOTE = "source code — keep it; clean its build output or git data instead"
 TRASH_NOTE = "empty the Trash in Finder to free this space"
 DOWNLOADS_NOTE = "review it and delete what you no longer need"
+DISTRO_NOTE = "installed toolchain/IDE — remove it with the tool that installed it (Toolbox, rustup, …)"
 
 # Disk overview stacked-bar groups, in display order.
 SEGMENTS: Tuple[Tuple[str, str], ...] = (
@@ -302,6 +344,47 @@ def is_installed_build(path: str, category: str, top: str) -> bool:
     ~/.vscode/extensions/<ext>/node_modules or <IDE>.app/Contents/.../node_modules."""
     return (category in INSTALLED_BUILD_CATEGORIES or (category == "home" and top.startswith("."))
             or ".app/" in path)
+
+
+def _names_apply(category: str, top: str, path: str) -> bool:
+    """Folder-name content rules hold in app data, not in caches (all cache), user content,
+    installed software, credentials or the Trash."""
+    if category in REGENERABLE_CATEGORIES or category in LOCKED_CATEGORIES \
+            or category in ("docker", "installed", "other"):
+        return False
+    if category == "home" and (not top.startswith(".") or top in SENSITIVE_DOTDIRS or top == ".Trash"):
+        return False
+    return "/node_modules/" not in path and ".app/" not in path
+
+
+def content_type(path: str, name: str, inherited: Optional[str], category: str, top: str,
+                 is_root: bool = False) -> Optional[str]:
+    """Content type of a folder (CONTENT_TYPES) or None: path rules, then the inherited software
+    type, then folder names in app data, else the parent's type. A root takes its category's type."""
+    low = path.lower().rstrip("/")
+    for suffix, t in PATH_CONTENT:
+        if low.endswith("/" + suffix):
+            return t
+    if is_root:
+        return CATEGORY_CONTENT.get(category)
+    if inherited in SOFTWARE_CONTENT or not _names_apply(category, top, path):
+        return inherited
+    t = NAME_CONTENT.get(name.lower())
+    if t:
+        return t
+    if category == "app_support" and _IDE_CONFIG_RE.match(name) \
+            and _base(low.rsplit("/", 1)[0]) in _IDE_CONFIG_PARENTS:
+        return "config"
+    return inherited
+
+
+def rule_category(category: str, ctype: Optional[str], app: Optional[dict], depth: int) -> str:
+    """Category the safety rules use: caches and logs inside app data are rated as cache/logs
+    (not for macOS components, whose data stays danger)."""
+    if depth > 0 and ctype in CONTENT_CATEGORY and category not in REGENERABLE_CATEGORIES \
+            and not (app and app.get("kind") == "system"):
+        return CONTENT_CATEGORY[ctype]
+    return category
 
 
 def bump(safety: str) -> str:
@@ -586,11 +669,13 @@ def kind_rules(node: Node, kind: str, knode: Node, app: Optional[dict], stale: b
 
 def assess(node: Node, depth: int, app: Optional[dict], category: str,
            ctx_name: str, cutoff: float, now: float, kind: Optional[str] = None,
-           knode: Optional[Node] = None, top: str = "") -> Tuple[List[str], str, str, bool]:
+           knode: Optional[Node] = None, top: str = "",
+           ctype: Optional[str] = None) -> Tuple[List[str], str, str, bool]:
     """(flags, safety, reason, in_use) for one node.
 
-    ``kind``/``knode``: effective detector kind and the node carrying it (nearest ancestor-or-self).
-    ``top``: name of the depth-1 ancestor (used for home-folder rules)."""
+    ``category`` is the rule category (``rule_category``). ``kind``/``knode``: effective detector
+    kind and the node carrying it (nearest ancestor-or-self). ``top``: name of the depth-1 ancestor
+    (used for home-folder rules). ``ctype``: effective content type."""
     if node.get("link_root"):
         return [], "danger", "Scanned separately → %s" % node["link_root"], False
     knode = knode if knode is not None else node
@@ -603,6 +688,14 @@ def assess(node: Node, depth: int, app: Optional[dict], category: str,
     subj = None
     clauses: List[str] = []
     locked = depth == 0 or category in LOCKED_CATEGORIES or category == "docker"
+    if ctype in KEEP_CONTENT and not locked and not kind:
+        # settings, plugins and installed toolchains are not rebuilt on demand
+        if "regenerable" in flags:
+            flags.remove("regenerable")
+        if safety == "safe":
+            safety = "caution"
+        if ctype == "distro":
+            note = DISTRO_NOTE
     if kind and not locked:
         safety, subj, clauses, note, _ = kind_rules(node, kind, knode, app, stale, now)
     elif category == "home" and top == ".Trash" and depth > 0:
@@ -729,7 +822,7 @@ def _top_entry(n: Node, app: Optional[dict]) -> dict:
     return {"path": n.get("path"), "name": n.get("name"), "size": _size(n),
             "flags": list(n.get("flags") or []), "safety": n.get("safety"),
             "reason": n.get("reason"), "app": app.get("name") if app else None,
-            "kind": n.get("kind")}
+            "kind": n.get("kind"), "content_type": n.get("content_type")}
 
 
 def frees_text(action: dict, frees: int) -> str:
@@ -932,7 +1025,12 @@ def annotate(result: dict, stale_days: int = 90, now: Optional[float] = None) ->
     action_nodes: Dict[str, Tuple[Node, Optional[dict]]] = {}
     action_seen: set = set()
     kind_nodes: List[Node] = []
+    by_type: Dict[str, int] = {}
     cand_bit = 1 << len(FLAG_ORDER)
+
+    def add_type(t: Optional[str], v: int) -> None:
+        if t:
+            by_type[t] = by_type.get(t, 0) + v
 
     for root in roots:
         cat0 = root.get("category") or "other"
@@ -940,10 +1038,11 @@ def annotate(result: dict, stale_days: int = 90, now: Optional[float] = None) ->
             cat0 = "installed"
         ctx0 = _base(root.get("path")) or root.get("name") or ""
         # stack item: node, depth, effective app, category, ctx name, covered bitmask,
-        #             effective kind, node carrying it, depth-1 ancestor name, inside a git dir
-        stack: List[tuple] = [(root, 0, None, cat0, ctx0, 0, None, None, "", False)]
+        #             effective kind, node carrying it, depth-1 ancestor name, inside a git dir,
+        #             parent's content type, subtree counted in by_type (not a nested root's copy)
+        stack: List[tuple] = [(root, 0, None, cat0, ctx0, 0, None, None, "", False, None, True)]
         while stack:
-            node, depth, inherited, cat, ctx, covered, kind, knode, top, in_git = stack.pop()
+            node, depth, inherited, cat, ctx, covered, kind, knode, top, in_git, ptype, counts = stack.pop()
             if depth == 1:
                 top = node.get("name") or ""
             if node.get("link_root"):
@@ -952,21 +1051,36 @@ def annotate(result: dict, stale_days: int = 90, now: Optional[float] = None) ->
                 continue
             app = node.get("app") or inherited
             real = depth > 0 and not node.get("synthetic")
+            is_root = depth == 0
             if real:
                 sw = nested.get(_path_key(node.get("path") or ""))
                 if sw is not None:
                     cat, ctx = sw
+                    is_root = True
+                    if counts:  # counted by the nested root itself
+                        add_type(ptype, -_size(node))
+                        counts = False
+            ctype = ptype if node.get("synthetic") else content_type(
+                node.get("path") or "", node.get("name") or "", ptype, cat, top, is_root)
+            if ctype:
+                node["content_type"] = ctype
+            else:
+                node.pop("content_type", None)
+            if counts and ctype != ptype and not node.get("synthetic"):
+                add_type(ctype, _size(node))
+                add_type(ptype, -_size(node))
+            rcat = rule_category(cat, ctype, app, depth)
             own_kind = None if node.get("synthetic") else node.get("kind")
             in_git = in_git or own_kind in GIT_KINDS
             if own_kind:
                 kind_nodes.append(node)
                 # repos/build dirs inside caches (Cargo git db, Bazel externals) stay cache;
                 # build dirs of installed software (global npm, extensions) stay installed software
-                if not (own_kind in CODE_KINDS and cat in REGENERABLE_CATEGORIES) and not (
+                if not (own_kind in CODE_KINDS and rcat in REGENERABLE_CATEGORIES) and not (
                         own_kind == "build_output" and is_installed_build(node.get("path") or "", cat, top)):
                     kind, knode = own_kind, node
-            flags, safety, reason, in_use = assess(node, depth, app, cat, ctx, cutoff, now,
-                                                   kind, knode, top)
+            flags, safety, reason, in_use = assess(node, depth, app, rcat, ctx, cutoff, now,
+                                                   kind, knode, top, ctype)
             node["flags"], node["safety"], node["reason"] = flags, safety, reason
             node["in_use"] = in_use
 
@@ -981,12 +1095,13 @@ def annotate(result: dict, stale_days: int = 90, now: Optional[float] = None) ->
                     if not covered & cand_bit and _path_key(p) not in action_nodes:
                         action_nodes[_path_key(p)] = (node, app)
                 if not covered & cand_bit and not in_git and _path_key(node.get("path") or "") not in root_keys \
-                        and is_candidate(node, depth, flags, safety, kind, knode, cat, top):
+                        and is_candidate(node, depth, flags, safety, kind, knode, rcat, top):
                     candidates.append(node)
                     eff_apps[id(node)] = app
                     covered |= cand_bit
             for child in node.get("children") or ():
-                stack.append((child, depth + 1, app, cat, ctx, covered, kind, knode, top, in_git))
+                stack.append((child, depth + 1, app, cat, ctx, covered, kind, knode, top, in_git,
+                              ctype, counts))
 
     # git repos whose .git folder is deeper than the scanned tree
     for repo in result.get("git_repos") or []:
@@ -1030,6 +1145,7 @@ def annotate(result: dict, stale_days: int = 90, now: Optional[float] = None) ->
         "by_flag": {f: sum(_size(n) for n in dedupe_by_prefix(flagged[f])) for f in FLAG_ORDER},
         "by_category": by_category,
         "by_kind": by_kind_totals(kind_nodes, [s for s in specials if not s.get("installed")]),
+        "by_content_type": {t: max(0, by_type.get(t, 0)) for t in CONTENT_TYPES if by_type.get(t, 0) > 0},
         "regenerable_total": sum(v for c, v in by_category.items() if c in REGENERABLE_CATEGORIES),
         "candidate_count": len(maximal),
         "action_count": action_count,

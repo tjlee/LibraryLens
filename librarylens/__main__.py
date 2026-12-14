@@ -53,6 +53,10 @@ def print_report(result: dict, top: int) -> None:
             print(f"  {human(seg['size']):>10}  {seg['label']}")
         print()
 
+    by_type = s.get("by_content_type") or {}
+    if by_type:
+        print("By content: " + ", ".join(f"{t} {human(v)}" for t, v in by_type.items()) + "\n")
+
     print("Roots:")
     for r in sorted(result["roots"], key=lambda r: -r["size"]):
         nested = f"  (inside {r['nested_in']})" if r.get("nested_in") else ""

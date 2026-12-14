@@ -862,6 +862,138 @@ class InsightsV2Test(unittest.TestCase):
         self.assertEqual(insights.human(0), "0 B")
 
 
+class ContentTypeTest(unittest.TestCase):
+    """node["content_type"] (cache/log/config/plugin/distro), its safety effects and by_content_type."""
+
+    def make(self) -> dict:
+        ij = f"{AS}/JetBrains/IntelliJIdea2026.3"
+        code = f"{AS}/Code"
+        slack = f"{CT}/com.tinyspeck.slackmacgap/Data/Library"
+        tb = f"{AS}/JetBrains/Toolbox/apps"
+        support = root("Application Support", "app_support", n(AS, 60 * GB, children=[
+            n(f"{AS}/JetBrains", 40 * GB, children=[
+                n(ij, 10 * GB, app=idea("2026.3", False), children=[
+                    n(f"{ij}/plugins", 4 * GB, children=[n(f"{ij}/plugins/foo/cache", 1 * GB, mtime=OLD)]),
+                    n(f"{ij}/options", 2 * GB),
+                ]),
+                n(f"{AS}/JetBrains/Toolbox", 30 * GB, children=[n(tb, 29 * GB, mtime=OLD)]),
+            ]),
+            n(code, 20 * GB, app=app("Visual Studio Code"), children=[
+                n(f"{code}/CachedData", 3 * GB, mtime=OLD),
+                n(f"{code}/logs", 1 * GB, mtime=OLD),
+                n(f"{code}/User", 5 * GB, mtime=OLD),
+                n(f"{code}/node_modules/x/cache", 1 * GB, mtime=OLD),
+            ]),
+        ]))
+        containers = root("Containers", "container", n(CT, 10 * GB, children=[
+            n(f"{CT}/com.tinyspeck.slackmacgap", 10 * GB, app=app("Slack", running=True), children=[
+                n(slack, 10 * GB, children=[n(f"{slack}/Caches", 6 * GB)]),
+            ]),
+            n(f"{CT}/com.apple.mail", 1 * GB, app=app("Mail", kind="system"), children=[
+                n(f"{CT}/com.apple.mail/Data/Library/Caches", 1 * GB, mtime=OLD),
+            ]),
+        ]))
+        home = root("Home", "home", n(H, 30 * GB, children=[
+            n(f"{H}/IdeaProjects", 10 * GB, children=[n(f"{H}/IdeaProjects/p/logs", 1 * GB, mtime=OLD)]),
+            n(f"{H}/.jdks", 8 * GB, mtime=OLD),
+            n(f"{H}/.config", 2 * GB),
+        ]))
+        rustup = root(".rustup", "dev_cache", n(f"{H}/.rustup", 5 * GB, children=[
+            n(f"{H}/.rustup/toolchains", 4 * GB, mtime=OLD),
+            n(f"{H}/.rustup/downloads", 1 * GB, mtime=OLD),
+        ]))
+        caches = root("Caches", "cache", n(C, 3 * GB, children=[n(f"{C}/foo/plugins", 1 * GB)]))
+        return {"scanned_at": NOW, "duration_s": 1.0, "home": H,
+                "roots": [support, containers, home, rustup, caches]}
+
+    def setUp(self) -> None:
+        self.r = self.make()
+        insights.annotate(self.r, now=NOW)
+        self.cands = {c["path"] for c in self.r["summary"]["top_candidates"]}
+
+    def node(self, path: str) -> dict:
+        stack = list(self.r["roots"])
+        while stack:
+            x = stack.pop()
+            if x.get("path") == path and not x.get("synthetic"):
+                return x
+            stack.extend(x.get("children") or [])
+        self.fail("no node " + path)
+
+    def ctype(self, path: str) -> Optional[str]:
+        return self.node(path).get("content_type")
+
+    def test_types(self) -> None:
+        ij = f"{AS}/JetBrains/IntelliJIdea2026.3"
+        self.assertEqual(self.ctype(C), "cache")
+        self.assertEqual(self.ctype(f"{H}/.rustup"), "cache")
+        self.assertEqual(self.ctype(ij), "config")
+        self.assertEqual(self.ctype(f"{ij}/options"), "config")
+        self.assertEqual(self.ctype(f"{ij}/plugins"), "plugin")
+        self.assertEqual(self.ctype(f"{ij}/plugins/foo/cache"), "plugin")  # names mean nothing in plugins
+        self.assertEqual(self.ctype(f"{AS}/JetBrains/Toolbox/apps"), "distro")
+        self.assertEqual(self.ctype(f"{AS}/Code/CachedData"), "cache")
+        self.assertEqual(self.ctype(f"{AS}/Code/logs"), "log")
+        self.assertIsNone(self.ctype(f"{AS}/Code/User"))
+        self.assertIsNone(self.ctype(f"{AS}/Code/node_modules/x/cache"))
+        self.assertEqual(self.ctype(f"{H}/.jdks"), "distro")
+        self.assertEqual(self.ctype(f"{H}/.config"), "config")
+        self.assertIsNone(self.ctype(f"{H}/IdeaProjects/p/logs"))      # user content
+        self.assertEqual(self.ctype(f"{H}/.rustup/toolchains"), "distro")
+        self.assertEqual(self.ctype(f"{C}/foo/plugins"), "cache")       # everything in Caches is cache
+        self.assertIsNone(self.ctype(AS))
+
+    def test_caches_in_app_data_are_safe(self) -> None:
+        cd = self.node(f"{AS}/Code/CachedData")
+        self.assertEqual(cd["safety"], "safe")
+        self.assertIn("regenerable", cd["flags"])
+        self.assertTrue(cd["reason"].startswith("Cache of Visual Studio Code"), cd["reason"])
+        self.assertIn(f"{AS}/Code/CachedData", self.cands)
+        self.assertIn(f"{AS}/Code/logs", self.cands)
+        self.assertNotIn(f"{AS}/Code/User", self.cands)
+        # sandbox cache of a running app: safe bumped to caution
+        sc = self.node(f"{CT}/com.tinyspeck.slackmacgap/Data/Library/Caches")
+        self.assertEqual(sc["safety"], "caution")
+        self.assertIn("quit Slack first", sc["reason"])
+        # macOS component data stays danger
+        self.assertEqual(self.node(f"{CT}/com.apple.mail/Data/Library/Caches")["safety"], "danger")
+
+    def test_keep_types_never_regenerable(self) -> None:
+        tc = self.node(f"{H}/.rustup/toolchains")
+        self.assertNotIn("regenerable", tc["flags"])
+        self.assertEqual(tc["safety"], "caution")
+        self.assertIn("Toolbox, rustup", tc["reason"])
+        self.assertNotIn(f"{H}/.rustup/toolchains", self.cands)
+        self.assertIn(f"{H}/.rustup/downloads", self.cands)
+        self.assertEqual(self.node(f"{AS}/JetBrains/Toolbox/apps")["safety"], "caution")
+        self.assertNotIn(f"{AS}/JetBrains/Toolbox/apps", self.cands)
+        self.assertNotIn(f"{H}/.jdks", self.cands)
+        # the config of an IDE version that is gone is still suggested (orphaned rule)
+        self.assertIn(f"{AS}/JetBrains/IntelliJIdea2026.3", self.cands)
+
+    def test_by_content_type_is_exclusive(self) -> None:
+        bt = self.r["summary"]["by_content_type"]
+        # Caches, .rustup minus its toolchains, VS Code cache, both sandbox caches
+        self.assertEqual(bt["cache"], (3 + 5 - 4 + 3 + 6 + 1) * GB)
+        self.assertEqual(bt["log"], 1 * GB)
+        self.assertEqual(bt["config"], (10 - 4 + 2) * GB)   # IDE config minus its plugins, ~/.config
+        self.assertEqual(bt["plugin"], 4 * GB)
+        self.assertEqual(bt["distro"], (29 + 8 + 4) * GB)
+        self.assertEqual(list(bt), [t for t in insights.CONTENT_TYPES if t in bt])
+
+    def test_nested_root_counted_once(self) -> None:
+        r = self.make()
+        r["roots"].append(root("VS Code cache", "cache", n(f"{AS}/Code/CachedData", 3 * GB, mtime=OLD),
+                               nested_in="Application Support"))
+        insights.annotate(r, now=NOW)
+        self.assertEqual(r["summary"]["by_content_type"], self.r["summary"]["by_content_type"])
+
+    def test_idempotent(self) -> None:
+        first = copy.deepcopy(self.r)
+        insights.annotate(self.r, now=NOW)
+        self.assertEqual(first, self.r)
+
+
 if __name__ == "__main__":
     unittest.main()
 
