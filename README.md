@@ -44,6 +44,7 @@ Bazel, Docker, Applications & System and Other. **⟳ Rescan** rescans a single 
 | **Folders** | Drill down into any location. Each row shows size, owning app, flags, a safety rating and a one-line reason (click **why?**). Folders scanned as a separate location appear as links to it. |
 | **Big files** | The largest single files (500 MB and up) anywhere in the scan, with **Reveal** and **Move to Trash**. |
 | **Git repos** | Every repository found, with `.git` size, packs, leftover temp files ("garbage"), loose objects, prunable worktrees and last commit, plus the git cleanup actions. A partial clone that has piled up promisor packs is marked *not repacked* — see below. |
+| **Docker** | Live Docker Desktop health: is the engine answering, how big its disk image is against its limit, free space on the Mac, the last "no space left on device" in its log, and what is inside its disk (like `docker system df`). Restart and cleanup buttons. |
 | **Candidates** | The top suggestions for reclaiming space: trash candidates and git actions, largest first. |
 
 ### Safety ratings and flags
@@ -88,8 +89,22 @@ running; quit the app first.
   tens of GB of memory for an hour. Only the count is measured, from the file names; LibraryLens
   never asks git for an object. *Run git gc* is the fix — it merges them into a single promisor pack.
 
-After Move to Trash the view updates right away. After a git action, the affected location is also
-rescanned in the background.
+- **Docker actions** (Docker view), each with its own confirmation and live output:
+  - *Restart Docker* (*Start Docker* when it isn't running): brings Docker Desktop back after it hung,
+    typically because its disk filled up. It asks Docker Desktop to stop; if it doesn't quit within a
+    minute, it terminates and then kills your Docker.app processes, opens the app again and waits for
+    the engine. Free space on the Mac first, or Docker dies again.
+  - *Delete unused build cache*, *Delete dangling images*, *Delete stopped containers*, *Delete all
+    unused images*: the `docker builder/image/container prune` equivalents, sent straight to the
+    engine. Blocked while the engine does not answer. Volumes are never pruned, because they hold data
+    such as databases.
+
+LibraryLens talks to the Docker engine through its socket with short timeouts rather than through the
+`docker` CLI, which hangs together with the engine. Space freed inside Docker returns to the Mac as
+Docker trims its disk image, usually within a minute.
+
+After Move to Trash the view updates right away. After a git or Docker cleanup action, the affected
+location is also rescanned in the background.
 
 ## Command line
 
@@ -98,6 +113,7 @@ python3 -m librarylens                          # same as `serve`
 python3 -m librarylens serve [--port 8765] [--no-browser]
 python3 -m librarylens scan [--top 30] [--depth 3] [--cached] [-q]
 python3 -m librarylens bazel [--cached] [--apply] [--yes] [--stale-days 30] [--cache-age 60]
+python3 -m librarylens docker [status | restart | prune-build | prune-images | prune-images-all | prune-containers] [-y]
 ```
 
 `serve` starts the browser UI. If the port is taken, it tries the next nine. `--no-browser`
@@ -129,12 +145,15 @@ An output base is only offered when its workspace is gone or it has been unused 
 never while a Bazel server or client holds it, and never if it was used in the last 24 hours. The
 disk cache is reported but never touched: Bazel trims it itself when `--experimental_disk_cache_gc_max_size`
 is set.
+`docker` prints Docker Desktop's health (the default, `status`) or runs one Docker action after a
+`[y/N]` prompt (`-y` skips it). Handy when Docker died and the UI isn't open.
 
 Two developer helpers:
 
 ```bash
 python3 -m librarylens.scanner ~/Library/Caches 25   # quick scan of one folder (benchmark)
 python3 -m librarylens.disk                          # disk overview as JSON
+python3 -m librarylens.dockerctl                     # Docker Desktop status as JSON
 ```
 
 ## macOS permissions
@@ -153,9 +172,9 @@ python3 -m librarylens.disk                          # disk overview as JSON
 ## Safety model
 
 - **Nothing happens without a click.** Scans only read. Every change is Move to Trash, one of the
-  three git actions, or one of the four Bazel reclaim actions, and each needs an explicit
-  confirmation in the UI. In the UI every action shows a measured preview before it runs, and on the
-  command line `bazel` is a dry run unless you pass `--apply`.
+  three git actions, one of the four Bazel reclaim actions or one of the five Docker actions, and each
+  needs an explicit confirmation. In the UI every Bazel action shows a measured preview before it runs,
+  and on the command line `bazel` is a dry run unless you pass `--apply`.
 - **Every change is checked again at the moment it runs.** Ratings and buttons in the UI are only
   advice. Move to Trash refuses `/`, your home folder, `~/Library`, the Trash itself, any scanned
   location's root, anything outside the scanned locations, anything inside a `.git` folder or a bare
@@ -170,7 +189,7 @@ python3 -m librarylens.disk                          # disk overview as JSON
   at the install base, `execroot` into your source tree), and bytes that are hard-linked elsewhere —
   repo cache content shared with a live output base — are not counted as freed, because removing one
   link does not free them.
-- **Audit log.** Every trash, git and Bazel action, successful or not, is appended as one JSON line to
+- **Audit log.** Every trash, git, Bazel and Docker action, successful or not, is appended as one JSON line to
   `~/.librarylens/actions.log`; dry runs are logged too, marked `"dry_run": true`.
 
 ## Files LibraryLens writes
@@ -178,7 +197,7 @@ python3 -m librarylens.disk                          # disk overview as JSON
 | Path | Purpose |
 |---|---|
 | `~/.librarylens/scan.json` | The last scan (written atomically, readable only by you). Delete it to start fresh. |
-| `~/.librarylens/actions.log` | Audit log of trash and git actions. |
+| `~/.librarylens/actions.log` | Audit log of trash, git and Docker actions. |
 
 ## Development
 

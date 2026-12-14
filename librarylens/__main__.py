@@ -1,4 +1,4 @@
-"""CLI entry point: `python3 -m librarylens serve` or `python3 -m librarylens scan`."""
+"""CLI entry point: `python3 -m librarylens serve`, `scan` or `docker`."""
 
 from __future__ import annotations
 
@@ -232,6 +232,49 @@ def bazel_command(args) -> int:
             print("    failed: %s" % res["error"], file=sys.stderr)
     print("\nFreed %s%s." % (human(freed), "; %d action(s) failed" % failed if failed else ""))
     return 1 if failed else 0
+DOCKER_CMDS = {"restart": "docker_restart", "prune-build": "docker_builder_prune",
+               "prune-images": "docker_image_prune", "prune-images-all": "docker_image_prune_all",
+               "prune-containers": "docker_container_prune"}
+
+
+def docker_cmd(cmd: str, yes: bool) -> int:
+    """`docker status` prints the health; the others run one dockerctl action after a [y/N] prompt."""
+    from . import dockerctl
+    st = dockerctl.status()
+    raw = st.get("raw") or {}
+    print(f"Docker Desktop: {st['state']}   Docker.raw {human(raw.get('allocated') or 0)}"
+          f" of {human(raw.get('max') or 0)}   free on the Mac {human(st.get('host_free') or 0)}")
+    df = st.get("df") or {}
+    if df:
+        bc, im, ct, vo = df["build_cache"], df["images"], df["containers"], df["volumes"]
+        print(f"  build cache {human(bc['size'])} ({human(bc['reclaimable'])} reclaimable)   images "
+              f"{human(im['size'])} ({im['unused_count']} unused, {human(im['unused'])})   stopped containers "
+              f"{ct['stopped']} ({human(ct['stopped_size'])})   volumes {human(vo['size'])}")
+    for h in st.get("hints") or []:
+        print("  ! " + h)
+    if cmd == "status":
+        return 0
+    act = next((a for a in st.get("actions") or [] if a["id"] == DOCKER_CMDS[cmd]), None)
+    if act is None:
+        print("Not available: Docker Desktop is not installed.", file=sys.stderr)
+        return 1
+    if act.get("blocked"):
+        print("Blocked: " + act["blocked"], file=sys.stderr)
+        return 1
+    print(f"\n{act['label']}: {act['confirm']}")
+    if not yes:
+        if not sys.stdin.isatty():
+            print("No terminal to confirm in; pass --yes.", file=sys.stderr)
+            return 1
+        if input("Proceed? [y/N] ").strip().lower() not in ("y", "yes"):
+            return 1
+    res = dockerctl.run(act["id"], on_output=lambda s: print("  " + s, flush=True))
+    if not res["ok"]:
+        print("Failed: " + str(res["error"]), file=sys.stderr)
+        return 1
+    print("Done.")
+    return 0
+
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="librarylens", description=__doc__)
@@ -254,10 +297,15 @@ def main(argv: list[str] | None = None) -> int:
     sb.add_argument("--cached", action="store_true", help="use the last scan instead of rescanning")
     sb.add_argument("--depth", type=int, default=3)
     sb.add_argument("-q", "--quiet", action="store_true")
+    dk = sub.add_parser("docker", help="Docker Desktop health, restart and cleanup")
+    dk.add_argument("what", nargs="?", default="status", choices=["status"] + list(DOCKER_CMDS))
+    dk.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     args = p.parse_args(argv)
 
     if args.cmd == "bazel":
         return bazel_command(args)
+    if args.cmd == "docker":
+        return docker_cmd(args.what, args.yes)
 
     if args.cmd == "scan":
         if args.cached:

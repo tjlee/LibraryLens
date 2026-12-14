@@ -527,3 +527,40 @@ It is logged with `"dry_run": true`. The git actions accept the flag too
 - CLI: `python3 -m librarylens bazel [--cached] [--apply] [--stale-days N] [--cache-age N]`.
   Without `--apply` it is a dry run and prints what would be deleted; `--apply` runs the unblocked
   actions in the same order and prints what each one freed.
+# Docker Desktop (`dockerctl.py`)
+
+Docker Desktop dies or hangs when its disk fills up (the Mac disk, so `Docker.raw` can't grow, or
+`Docker.raw` reaching its limit). Then the engine socket stops answering and the `docker` CLI hangs.
+`dockerctl` imports nothing from the package; `server` and `__main__` use it.
+
+```python
+def status(with_df: bool = True) -> dict      # live, never raises, ~3 s when the engine hangs
+# {"installed","app_path","socket","state": "running"|"starting"|"unresponsive"|"stopped"|"not_installed",
+#  "processes": int|None, "backend_age_s", "raw": {"path","allocated","max"}|None, "host_free",
+#  "enospc_at": epoch|None,  # newest "no space left on device" in the engine log's tail
+#  "df": {"images": {"count","size","dangling","dangling_count","unused","unused_count"},
+#         "containers": {"count","running","stopped","stopped_size"}, "volumes": {"count","size"},
+#         "build_cache": {"count","size","reclaimable"}} | None, "df_error",
+#  "hints": [str], "actions": [descriptor], "collected_at"}
+def run(action_id: str, on_output=None) -> dict    # {"ok","error","freed","details"}; never raises
+ACTION_IDS = ("docker_restart", "docker_builder_prune", "docker_image_prune", "docker_image_prune_all",
+              "docker_container_prune")
+```
+- Descriptors look like git action descriptors (`id`, `label`, `frees`, `frees_estimated`, `safety`,
+  `blocked`, `background: True`, `confirm`). Prunes are blocked unless the engine answers.
+- Engine calls go over the unix socket (`$DOCKER_HOST` `unix://`, `~/.docker/run/docker.sock`,
+  `/var/run/docker.sock`): `GET /_ping` (3 s), `GET /system/df` (10 s), `POST /build/prune?all=1`,
+  `/images/prune` (dangling, or `dangling=false` for all unused), `/containers/prune` (30 min).
+  No volume pruning, ever.
+- `docker_restart`: `docker desktop stop` (process group killed after 60 s), then SIGTERM, then SIGKILL
+  to this user's processes whose command starts with `<Docker.app>/Contents/` (re-listed before each
+  signal), then `open -a <Docker.app>`, then wait for `/_ping` (up to 4 min). A `ps` failure never
+  counts as "stopped".
+- `freed` = how much `Docker.raw` shrank on the Mac; `details["reclaimed"]` = the engine's
+  `SpaceReclaimed` inside its disk.
+
+Server: `GET /api/docker` (status, cached 5 s, plus `"job"`: the running Docker job or None) and
+`POST /api/docker/action {"action","confirm": true}` (re-reads the status, refuses blocked or
+unavailable actions and a second Docker job, runs it as a background job on `JOB_PATH`; after a
+successful prune, the `docker` category roots are rescanned). Docker ids are not accepted by
+`/api/action`. UI: **Docker** tab. CLI: `python3 -m librarylens docker [status|restart|prune-...] [-y]`.

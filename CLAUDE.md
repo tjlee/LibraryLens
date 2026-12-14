@@ -24,8 +24,10 @@ python3 -m librarylens serve [--port 8765] [--no-browser]   # browser UI (also t
 python3 -m librarylens scan --top 30 [--depth 3] [--cached] [-q]   # terminal report
 python3 -m librarylens.scanner ~/Library/Caches 25           # quick single-path scan benchmark
 python3 -m librarylens.disk                                  # dump disk.overview() JSON
+python3 -m librarylens.dockerctl                             # dump live Docker Desktop status JSON
+python3 -m librarylens docker [status|restart|prune-build|...] [-y]   # Docker health / restart / prune
 
-python3 -m unittest discover -s librarylens/tests -t .       # all tests (~170, ~12 s)
+python3 -m unittest discover -s librarylens/tests -t .       # all tests (~235, ~12 s)
 python3 -m unittest librarylens.tests.test_trash             # one module
 python3 -m unittest librarylens.tests.test_scanner.SomeTest.test_name   # one test
 ```
@@ -42,7 +44,7 @@ scanner.scan_all → disk.overview → resolver.annotate → detectors.annotate 
 
 Each stage **mutates the ScanResult dict in place** and adds keys to nodes: `app`, then `kind`/`details`/`actions`, then `flags`/`safety`/`reason`/`content_type`, and finally `result["summary"]`. `pipeline.reannotate` re-runs the stages after the scan, without rescanning, once a trash or action has been applied. Progress is reported as plain strings, and stage boundaries are sent as `"phase:<name>"`.
 
-Module isolation matters. `scanner`, `resolver`, `insights`, `disk`, `trash` and `actions` import nothing from the package, so each one can be tested alone. The one exception is `detectors`, which imports `actions` (for `available()` and the read-only git helpers). Only `pipeline`, `server` and `__main__` wire modules together. `server` imports lazily through `App.mod(name)`, and tests inject stubs via `App(modules={...})`.
+Module isolation matters. `scanner`, `resolver`, `insights`, `disk`, `trash`, `actions` and `dockerctl` import nothing from the package, so each one can be tested alone. The one exception is `detectors`, which imports `actions` (for `available()` and the read-only git helpers). Only `pipeline`, `server` and `__main__` wire modules together. `server` imports lazily through `App.mod(name)`, and tests inject stubs via `App(modules={...})`.
 
 Key cross-module ideas:
 - **Roots** (`scanner.default_roots`) overlap by design. A Root's `exclude` list removes subtrees that another root scans; in their place the parent gets a zero-size `link_root` stub. `nested_in` marks roots that lie inside another root without being excluded from it (e.g. Docker inside Containers). Totals sum only non-nested roots. Get this wrong and you double-count.
@@ -50,7 +52,8 @@ Key cross-module ideas:
 - **Partial rescans**: `scan_all(only=[labels], prev=result)` rescans those roots and copies the rest from `prev`. `cancel` (a `threading.Event`) raises `scanner.Cancelled`.
 - **App attribution** (`resolver.py`) works in a fixed order: JetBrains versioned folders, then `known_apps.json` entries (fnmatch globs, `descend`, install checks), then container plists, then bundle IDs, then name matching. Add new tools or caches to `known_apps.json` rather than to code.
 - **Safety rules** live in the tables at the top of `insights.py`. A detector `kind` is inherited down the tree, and the nearest one wins. So is the `content_type` (cache/log/config/plugin/distro, as in jbdu): caches and logs found inside app data are rated like the Caches/Logs roots, while config, plugins and installed toolchains are never regenerable.
-- **Destructive operations re-validate everything at run time.** UI and descriptors are only advisory. `trash.validate` refuses `/`, `~`, `~/Library`, the Trash, scan roots themselves, anything outside the allowed roots, and anything containing `.git` or inside a bare repo (path checks are case-insensitive, like APFS). The server re-checks which apps are running right before a trash (`resolver` + `insights` on the live result), since `in_use` from the scan may be days old. `actions.run` allows only `git_delete_temp_packs`, `git_worktree_prune` and `git_gc`. Both append JSON lines to `~/.librarylens/actions.log`.
+- **Destructive operations re-validate everything at run time.** UI and descriptors are only advisory. `trash.validate` refuses `/`, `~`, `~/Library`, the Trash, scan roots themselves, anything outside the allowed roots, and anything containing `.git` or inside a bare repo (path checks are case-insensitive, like APFS). The server re-checks which apps are running right before a trash (`resolver` + `insights` on the live result), since `in_use` from the scan may be days old. `actions.run` allows only `git_delete_temp_packs`, `git_worktree_prune` and `git_gc`. `dockerctl.run` allows only `docker_restart` and four prunes (build cache, dangling images, all unused images, stopped containers), never volumes. All of them append JSON lines to `~/.librarylens/actions.log`.
+- **Docker hangs together with its CLI.** `dockerctl` talks to the engine over its unix socket with short timeouts (never through the `docker` CLI for status or prune), runs subprocesses in their own process group and kills the whole group on timeout, because CLI plugins run as grandchildren that keep the pipes open. A restart stops Docker Desktop through the CLI first, then signals only this user's processes from the Docker.app bundle (TERM, then KILL), then runs `open -a` and waits for `/_ping`.
 
 ## Server / UI
 

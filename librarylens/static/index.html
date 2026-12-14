@@ -180,6 +180,8 @@ tr.stub { cursor: pointer; }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
 .card h2 { font-size: 15px; margin: 0 0 4px; }
 .card h2 .muted { font-weight: 400; font-size: 13px; }
+.hints { margin: 8px 0 0; padding-left: 18px; color: var(--caution); }
+.hints li { margin: 2px 0; }
 .card.hl { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 12px 0 16px; }
 .tile { background: var(--panel2); border-radius: 8px; padding: 9px 12px; }
@@ -313,12 +315,14 @@ const PHASES = [["scan", "Scanning"], ["disk", "Reading disk layout"], ["apps", 
 const LOCK_MSG = "partially unreadable — grant Full Disk Access to Terminal";
 const GIT_MSG = "Inside a git repository's .git folder — use the git cleanup actions (Git repos tab) instead";
 const ROW_LIMIT = 400;
-const VIEWS = [["disk", "Disk"], ["folders", "Folders"], ["big", "Big files"], ["git", "Git repos"], ["bazel", "Bazel"], ["top", "Candidates"]];
+const VIEWS = [["disk", "Disk"], ["folders", "Folders"], ["big", "Big files"], ["git", "Git repos"], ["bazel", "Bazel"], ["docker", "Docker"], ["top", "Candidates"]];
 
 let DATA = null;           // ScanResult
 let STATUS = null;         // last /api/status
 let DISK = null;           // live /api/disk
 let JOBS = [];             // /api/jobs
+let DOCKER = null;         // live /api/docker
+let dockerTimer = null, dockerLoading = false;
 let rootByPath = new Map();
 let kindIndex = new Map(); // kind -> [outermost nodes]
 let nav = [];              // stack of nodes; [] = all locations
@@ -579,7 +583,7 @@ async function pollJobs() {
   }
   renderJobs(); renderHeader();
   if (JOBS.some((x) => x.state === "running")) jobTimer = setTimeout(pollJobs, 1000);
-  if (finished) { await loadScan(); schedulePoll(200); }
+  if (finished) { if (view === "docker") loadDocker(); await loadScan(); schedulePoll(200); }
 }
 function showBanner(msg) { const b = $("#banner"); b.textContent = msg; b.classList.add("on"); }
 function hideBanner() { $("#banner").classList.remove("on"); }
@@ -693,6 +697,7 @@ function renderMain() {
   else if (view === "big") renderBig(m);
   else if (view === "git") renderGit(m);
   else if (view === "bazel") renderBazel(m);
+  else if (view === "docker") renderDocker(m);
   else if (view === "top") renderTopView(m);
   else renderFolders(m);
   renderProgress();
@@ -1400,6 +1405,84 @@ function renderJobs() {
   el.querySelectorAll("pre").forEach((p) => { p.scrollTop = p.scrollHeight; });
 }
 
+// ---------- docker tab ----------
+const DOCKER_STATE = {
+  running: ["safe", "running", "The Docker engine answers."],
+  starting: ["caution", "starting", "Docker Desktop is starting; the engine does not answer yet."],
+  unresponsive: ["danger", "not responding", "Docker Desktop is running, but its engine does not answer — typically after its disk filled up."],
+  stopped: ["caution", "stopped", "Docker Desktop is not running."],
+  not_installed: ["", "not installed", "Docker Desktop (/Applications/Docker.app) was not found."],
+};
+async function loadDocker(fresh) {
+  clearTimeout(dockerTimer); dockerTimer = null;
+  if (view !== "docker" || dockerLoading) return;
+  dockerLoading = true;
+  if (fresh) { DOCKER = null; renderMain(); }
+  let j;
+  try { j = await api("GET", "/api/docker"); } finally { dockerLoading = false; }
+  DOCKER = j && j.state ? j : { error: (j && j.error) || "Could not read the Docker status" };
+  if (view === "docker") { renderMain(); dockerTimer = setTimeout(loadDocker, DOCKER.state === "running" && !DOCKER.job ? 30000 : 5000); }
+}
+function renderDocker(m) {
+  const d = DOCKER;
+  let h = tabsHtml() + `<div class="toolbar"><div class="crumbs"><span class="here">Docker Desktop</span></div><button type="button" class="small" data-docker-refresh>⟳ Refresh</button></div>`;
+  if (!d) { if (!dockerLoading) setTimeout(loadDocker, 0);
+    m.innerHTML = h + `<div class="card"><p class="muted">Asking Docker… (up to a few seconds when its engine hangs)</p></div><div class="jobs" id="jobs"></div>`; renderJobs(); return; }
+  if (d.error) { m.innerHTML = h + `<div class="card"><p class="err">${esc(d.error)}</p></div><div class="jobs" id="jobs"></div>`; renderJobs(); return; }
+  const s = DOCKER_STATE[d.state] || ["", d.state, ""];
+  const raw = d.raw || {}, df = d.df || {};
+  const tile = (l, v, sub) => `<div class="tile"><div class="lbl">${esc(l)}</div><div class="val">${v}</div><div class="sub">${sub || ""}</div></div>`;
+  h += `<div class="card"><h2>Engine <span class="pill ${esc(s[0])}">${esc(s[1])}</span></h2><p class="muted" style="margin:4px 0 0">${esc(s[2])}</p>
+    <div class="tiles">
+      ${tile("Docker disk on the Mac", esc(fmtSize(raw.allocated)), raw.max ? "of a " + esc(fmtSize(raw.max)) + " limit (" + esc(fmtPct(raw.allocated / raw.max * 100)) + ")" : "Docker.raw not found")}
+      ${tile("Free on the Mac", esc(fmtSize(d.host_free)), "")}
+      ${tile("Last “no space left”", d.enospc_at ? esc(ago(d.enospc_at)) : "—", d.enospc_at ? esc(new Date(d.enospc_at * 1000).toLocaleString()) : "none in the engine log")}
+    </div>`;
+  if ((d.hints || []).length) h += `<ul class="hints">` + d.hints.map((x) => `<li>${esc(x)}</li>`).join("") + `</ul>`;
+  h += `</div>`;
+  if (d.df) {
+    const row = (name, size, rec, note) => `<tr><td>${esc(name)}</td><td class="num">${esc(fmtSize(size))}</td><td class="num">${rec != null ? esc(fmtSize(rec)) : ""}</td><td class="muted">${note}</td></tr>`;
+    const bc = df.build_cache || {}, im = df.images || {}, ct = df.containers || {}, vo = df.volumes || {};
+    h += `<div class="card"><h2>Inside Docker's disk <span class="muted">(like <span class="mono">docker system df</span>)</span></h2><table><thead><tr><th>Type</th><th class="num">Size</th><th class="num">Reclaimable</th><th></th></tr></thead><tbody>
+      ${row("Build cache", bc.size, bc.reclaimable, esc(fmtNum(bc.count)) + " records")}
+      ${row("Images", im.size, im.unused, esc(fmtNum(im.count)) + " images · " + esc(fmtNum(im.unused_count)) + " unused · " + esc(fmtNum(im.dangling_count)) + " dangling (" + esc(fmtSize(im.dangling)) + ")")}
+      ${row("Containers", ct.stopped_size, ct.stopped_size, esc(fmtNum(ct.running)) + " running · " + esc(fmtNum(ct.stopped)) + " stopped")}
+      ${row("Volumes", vo.size, null, esc(fmtNum(vo.count)) + " volumes — never pruned here (they hold data); use <span class=\"mono\">docker volume rm</span>")}
+      </tbody></table></div>`;
+  } else if (d.df_error) h += `<div class="card"><p class="muted">Could not read disk usage: ${esc(d.df_error)}</p></div>`;
+  const job = d.job || JOBS.find((x) => x.state === "running" && (x.action || "").startsWith("docker_"));
+  h += `<div class="card"><h2>Actions</h2><div class="actbtns" style="padding-left:0">` + (d.actions || []).map((a) =>
+    `<button type="button" class="actbtn ${esc(a.safety || "")}" data-docker-act="${esc(a.id)}"${a.blocked || job ? " disabled" : ""} title="${esc(a.blocked ? "Blocked: " + a.blocked : job ? "Another Docker action is running" : a.confirm || "")}">
+      <span class="al">${esc(a.label)}</span><span class="as">${a.id === "docker_restart" ? "stops containers · takes a minute or two" : esc(freesTxt(a))}</span>${a.blocked ? `<span class="blockmsg">Blocked: ${esc(a.blocked)}</span>` : ""}</button>`).join("") +
+    `</div><p class="faint" style="margin:8px 0 0;font-size:11.5px">Space freed inside Docker returns to the Mac as Docker trims its disk image (Docker.raw), usually within a minute.</p></div><div class="jobs" id="jobs"></div>`;
+  m.innerHTML = h;
+  renderJobs();
+}
+function openDockerAction(d) {
+  const state = { type: "docker", d, busy: false };
+  const needAck = d.safety === "caution";
+  state.ready = () => !d.blocked && !state.busy && (!needAck || !!($("#m-ack") && $("#m-ack").checked));
+  state.ok = () => doDockerAction(state);
+  showModal(`<h2 id="m-title">${esc(d.label)}</h2>
+    <dl>${d.id === "docker_restart" ? "" : `<dt>Frees</dt><dd><b>${d.frees ? (d.frees_estimated ? "up to ~" : "~") + esc(fmtSize(d.frees)) : "little or nothing"}</b> inside Docker's disk</dd>`}
+    <dt>Safety</dt><dd>${d.safety ? `<span class="pill ${esc(d.safety)}">${esc(d.safety)}</span>` : "—"}</dd>
+    <dt>Runs</dt><dd>in the background — live output appears in the Docker tab</dd></dl>
+    <div class="confirm">${esc(d.confirm || "")}</div>
+    ${d.blocked ? `<div class="err">Blocked: ${esc(d.blocked)}</div>` : needAck ? `<label class="confirm"><input type="checkbox" id="m-ack"> I understand what this does.</label>` : ""}
+    <div class="err" id="m-err"></div>
+    <div class="btns"><button type="button" id="m-cancel">Cancel</button><button type="button" id="m-ok" class="primary">Start</button></div>`, state);
+}
+async function doDockerAction(s) {
+  if (!s.ready()) return;
+  s.busy = true; updateModal();
+  $("#m-ok").textContent = "Starting…";
+  const j = await api("POST", "/api/docker/action", { action: s.d.id, confirm: true });
+  if (!j.ok) { s.busy = false; $("#m-ok").textContent = "Start"; updateModal(); $("#m-err").textContent = j.error || "Failed"; return; }
+  closeModal();
+  toast(`${s.d.label} started — output below.`);
+  await pollJobs(); loadDocker();
+}
+
 // ---------- navigation ----------
 function drill(n) {
   const t = drillTarget(n);
@@ -1592,9 +1675,13 @@ document.addEventListener("click", (e) => {
   const go = t.closest("[data-go]");
   if (go) { view = go.dataset.go; renderMain(); renderSidebar(); return; }
   const vb = t.closest("[data-view]");
-  if (vb) { view = vb.dataset.view; showAll = false; if (view === "disk") loadDisk(); if (view === "git" || view === "bazel") pollJobs(); renderMain(); renderSidebar(); return; }
+  if (vb) { view = vb.dataset.view; showAll = false; if (view === "disk") loadDisk(); if (view === "git" || view === "bazel" || view === "docker") pollJobs(); if (view === "docker") loadDocker(); renderMain(); renderSidebar(); return; }
   const bz = t.closest("[data-bz]");
   if (bz) { const it = BZ[+bz.dataset.bz]; if (it) openActionWithPreview(it.path, it.d, it.title); return; }
+  const da = t.closest("[data-docker-act]");
+  if (da) { const d = ((DOCKER && DOCKER.actions) || []).find((x) => x.id === da.dataset.dockerAct); if (d) openDockerAction(d); return; }
+  const dr = t.closest("[data-docker-refresh]");
+  if (dr) { loadDocker(true); return; }
   const sb = t.closest("#sidebar [data-root]");
   if (sb) {
     const i = sb.dataset.root;

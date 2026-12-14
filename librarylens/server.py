@@ -17,6 +17,8 @@ Endpoints:
   POST /api/reveal        {"path"}
   POST /api/action        {"path", "action", "confirm": true}
                           {"path", "action", "preview": true}  dry run: measure only, no job, no change
+  GET  /api/docker        live Docker Desktop health + action descriptors (dockerctl.status(), cached 5 s)
+  POST /api/docker/action {"action", "confirm": true}  restart / prune; always a background job
 """
 from __future__ import annotations
 
@@ -41,6 +43,7 @@ TOKEN_PLACEHOLDER = "__LL_TOKEN__"
 MAX_BODY = 64 * 1024
 PORT_TRIES = 10
 DISK_TTL_S = 30.0
+DOCKER_TTL_S = 5.0
 JOB_TAIL_LINES = 50
 MAX_FINISHED_JOBS = 30
 # The allow-list of actions (contract "Actions"); actions.ACTIONS / actions.ACTION_IDS extend it if present.
@@ -117,6 +120,8 @@ class App:
         self.job_threads = []
         self._job_ids = itertools.count(1)
         self._disk = None            # (fetched_at, overview)
+        self.docker_lock = threading.Lock()
+        self._docker = None          # (fetched_at, status)
         self.port = None
 
     # ---- modules -------------------------------------------------------------------------
@@ -899,6 +904,89 @@ class App:
             body["summary"] = (self.result or {}).get("summary")
         return (HTTPStatus.OK if body["ok"] else HTTPStatus.INTERNAL_SERVER_ERROR), body
 
+    # ---- Docker ----------------------------------------------------------------------------
+    def docker_status(self, fresh: bool = False) -> dict:
+        """dockerctl.status(), cached DOCKER_TTL_S (it may take seconds when the engine hangs)."""
+        with self.docker_lock:
+            now = time.time()
+            if not fresh and self._docker and now - self._docker[0] < DOCKER_TTL_S:
+                return self._docker[1]
+            try:
+                st = self.mod("dockerctl").status()
+            except ApiError:
+                raise
+            except Exception as e:
+                raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "docker status failed: %s: %s"
+                               % (type(e).__name__, e))
+            if not isinstance(st, dict):
+                raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "dockerctl.status() returned no dict")
+            with self.jobs_lock:
+                st = dict(st, job=next((self._public_job(j) for j in reversed(list(self.jobs.values()))
+                                        if j["state"] == "running" and j["action"].startswith("docker_")), None))
+            self._docker = (now, st)
+            return st
+
+    def run_docker_action(self, action: Any, confirm: Any) -> tuple:
+        """Start a Docker action as a background job. Returns (http_status, body)."""
+        dmod = self.mod("dockerctl")
+        ids = tuple(getattr(dmod, "ACTION_IDS", ()) or ())
+        if not isinstance(action, str) or action not in ids:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "unknown Docker action '%s'" % action)
+        if confirm is not True:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "actions must be confirmed ('confirm': true)")
+        st = self.docker_status(fresh=True)
+        desc = next((d for d in st.get("actions") or [] if isinstance(d, dict) and d.get("id") == action), None)
+        if desc is None:
+            raise ApiError(HTTPStatus.CONFLICT, "action '%s' is not available now" % action)
+        if desc.get("blocked"):
+            raise ApiError(HTTPStatus.CONFLICT, "blocked: %s" % desc["blocked"], blocked=desc["blocked"])
+        path = os.path.expanduser(getattr(dmod, "JOB_PATH", "~/Library/Containers/com.docker.docker"))
+        with self.jobs_lock:
+            for j in self.jobs.values():
+                if j["state"] == "running" and j["action"].startswith("docker_"):
+                    raise ApiError(HTTPStatus.CONFLICT, "another Docker action (%s) is still running"
+                                   % (j.get("label") or j["action"]))
+            job = {"id": "j%d" % next(self._job_ids), "action": action, "label": desc.get("label"),
+                   "path": path, "state": "running", "started_at": time.time(), "finished_at": None,
+                   "error": None, "freed": None, "details": None, "background": True,
+                   "_tail": collections.deque(maxlen=JOB_TAIL_LINES), "_progress": False, "_gen": None}
+            self.jobs[job["id"]] = job
+            self._trim_jobs()
+        with self.docker_lock:
+            self._docker = None
+        t = threading.Thread(target=self._execute_docker_job, args=(job, dmod),
+                             name="librarylens-job-" + job["id"], daemon=True)
+        self.job_threads = [x for x in self.job_threads if x.is_alive()] + [t]
+        t.start()
+        return HTTPStatus.ACCEPTED, {"ok": True, "background": True, "job": self.job_by_id(job["id"])}
+
+    def _execute_docker_job(self, job: dict, dmod) -> None:
+        try:
+            res = dmod.run(job["action"], on_output=lambda s: self._job_output(job, s))
+            if not isinstance(res, dict):
+                res = {"ok": False, "error": "the action returned no result"}
+        except Exception as e:
+            traceback.print_exc()
+            res = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+        ok = bool(res.get("ok"))
+        try:
+            freed = int(res.get("freed") or 0)
+        except (TypeError, ValueError):
+            freed = 0
+        labels = []
+        if ok and job["action"] != "docker_restart":
+            with self.lock:  # Docker.raw shrank: rescan the Docker locations
+                labels = [x.get("label") for x in (self.result or {}).get("roots") or []
+                          if x.get("category") == "docker" and x.get("label")]
+        with self.jobs_lock:
+            job.update(state="done" if ok else "failed", finished_at=time.time(),
+                       error=None if ok else (res.get("error") or "the action failed"),
+                       freed=freed, details=res.get("details"), rescan=labels)
+        with self.docker_lock:
+            self._docker = None
+        if labels:
+            self.request_rescan(labels, repair=True)
+
     def job_by_id(self, jid: str) -> Optional[dict]:
         with self.jobs_lock:
             j = self.jobs.get(jid)
@@ -1102,6 +1190,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, self.app.disk_overview())
             elif path == "/api/jobs":
                 self._json(HTTPStatus.OK, self.app.jobs_json())
+            elif path == "/api/docker":
+                self._json(HTTPStatus.OK, self.app.docker_status())
             elif path == "/favicon.ico":
                 self._send(HTTPStatus.NO_CONTENT, b"", "image/x-icon")
             else:
@@ -1144,6 +1234,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     status, body = self.app.run_action(data.get("path"), data.get("action"),
                                                        data.get("confirm"))
+                self._json(status, body)
+            elif path == "/api/docker/action":
+                status, body = self.app.run_docker_action(data.get("action"), data.get("confirm"))
                 self._json(status, body)
             else:
                 raise ApiError(HTTPStatus.NOT_FOUND, "not found")

@@ -182,8 +182,8 @@ SYSTEM_LIB_NOTE = "system-wide data, needs admin — do not delete by hand"
 SWAP_NOTE = "managed by macOS — shrinks after a restart"
 APP_NOTE = "to uninstall, quit it and drag it to the Trash in Finder (or use its uninstaller)"
 INSTALLED_NOTE = "remove it with its package manager (e.g. `brew uninstall`, `brew cleanup`)"
-DOCKER_NOTE = ('use `docker system prune` or Docker Desktop "Clean / Purge data" '
-               "instead of deleting the VM disk")
+DOCKER_NOTE = ("clean it in the Docker tab (build cache, images, stopped containers) or with "
+               "`docker system prune` instead of deleting the VM disk")
 ORPHAN_DATA_NOTE = "app is gone, but it may hold your documents — review before deleting"
 OLD_DATA_NOTE = "settings of an older version — review before deleting"
 ERROR_NOTE = "partially unreadable (grant Full Disk Access)"

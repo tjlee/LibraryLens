@@ -1167,5 +1167,103 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(self.stubs.saved), 1)
 
 
+
+class FakeDockerctl:
+    ACTION_IDS = ("docker_restart", "docker_builder_prune")
+    JOB_PATH = L + "/Containers/com.docker.docker"
+
+    def __init__(self):
+        self.state = "unresponsive"
+        self.status_calls = 0
+        self.runs = []
+        self.gate = threading.Event()
+        self.gate.set()
+        self.result = {"ok": True, "error": None, "freed": 7, "details": {"reclaimed": 9}}
+
+    def status(self):
+        self.status_calls += 1
+        down = None if self.state == "running" else "the Docker engine is not responding — restart it first"
+        return {"state": self.state, "hints": [], "actions": [
+            {"id": "docker_restart", "label": "Restart Docker", "blocked": None, "background": True},
+            {"id": "docker_builder_prune", "label": "Delete unused build cache", "blocked": down,
+             "background": True}]}
+
+    def run(self, action_id, on_output=None):
+        self.runs.append(action_id)
+        if on_output:
+            on_output("Asking Docker Desktop to stop…")
+        self.gate.wait(10)
+        return dict(self.result)
+
+
+class DockerServerTest(unittest.TestCase):
+    """/api/docker and /api/docker/action, with a fake dockerctl (ServerTest's server and helpers)."""
+    join_scans, wait_for, req, jreq = ServerTest.join_scans, ServerTest.wait_for, ServerTest.req, ServerTest.jreq
+
+    def setUp(self):
+        ServerTest.setUp(self)
+        self.docker = FakeDockerctl()
+        self.app.modules["dockerctl"] = self.docker
+
+    def tearDown(self):
+        self.docker.gate.set()
+        ServerTest.tearDown(self)
+
+    def test_status_is_cached(self):
+        status, body = self.jreq("GET", "/api/docker")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["state"], "unresponsive")
+        self.assertIsNone(body["job"])
+        self.jreq("GET", "/api/docker")
+        self.assertEqual(self.docker.status_calls, 1)
+
+    def test_action_validation(self):
+        self.assertEqual(self.jreq("POST", "/api/docker/action", {"action": "docker_volume_prune", "confirm": True})[0], 400)
+        self.assertEqual(self.jreq("POST", "/api/docker/action", {"action": "docker_restart"})[0], 400)
+        self.assertEqual(self.jreq("POST", "/api/docker/action", {"action": "docker_restart", "confirm": True},
+                                   token=False)[0], 403)
+        status, body = self.jreq("POST", "/api/docker/action", {"action": "docker_builder_prune", "confirm": True})
+        self.assertEqual(status, 409)
+        self.assertIn("restart it first", body["error"])
+        self.assertEqual(self.docker.runs, [])
+        # docker ids are not accepted by the scan-node action endpoint
+        status, _ = self.jreq("POST", "/api/action", {"path": self.docker.JOB_PATH, "action": "docker_restart",
+                                                      "confirm": True})
+        self.assertEqual(status, 400)
+
+    def test_restart_job(self):
+        self.docker.gate.clear()
+        status, body = self.jreq("POST", "/api/docker/action", {"action": "docker_restart", "confirm": True})
+        self.assertEqual(status, 202, body)
+        jid = body["job"]["id"]
+        self.assertTrue(self.wait_for(lambda: self.docker.runs == ["docker_restart"]))
+        # one Docker action at a time
+        status, body = self.jreq("POST", "/api/docker/action", {"action": "docker_restart", "confirm": True})
+        self.assertEqual(status, 409)
+        self.assertEqual(self.jreq("GET", "/api/docker")[1]["job"]["id"], jid)
+        self.docker.gate.set()
+        self.assertTrue(self.wait_for(lambda: self.app.job_by_id(jid)["state"] == "done"))
+        job = self.app.job_by_id(jid)
+        self.assertIn("Asking Docker Desktop to stop", job["output_tail"])
+        self.assertEqual(job["rescan"], [])          # a restart frees nothing: no rescan
+
+    def test_prune_rescans_docker_roots(self):
+        self.docker.state = "running"
+        status, body = self.jreq("POST", "/api/docker/action", {"action": "docker_builder_prune", "confirm": True})
+        self.assertEqual(status, 202, body)
+        jid = body["job"]["id"]
+        self.assertTrue(self.wait_for(lambda: self.app.job_by_id(jid)["state"] == "done"))
+        self.assertEqual(self.app.job_by_id(jid)["rescan"], ["Docker"])
+        self.assertEqual(self.app.job_by_id(jid)["freed"], 7)
+        self.assertTrue(self.wait_for(lambda: any(r["only"] == ["Docker"] for r in self.stubs.runs)))
+
+    def test_failed_action(self):
+        self.docker.result = {"ok": False, "error": "could not stop Docker Desktop", "freed": 0}
+        status, body = self.jreq("POST", "/api/docker/action", {"action": "docker_restart", "confirm": True})
+        jid = body["job"]["id"]
+        self.assertTrue(self.wait_for(lambda: self.app.job_by_id(jid)["state"] == "failed"))
+        self.assertEqual(self.app.job_by_id(jid)["error"], "could not stop Docker Desktop")
+
+
 if __name__ == "__main__":
     unittest.main()
