@@ -927,21 +927,54 @@ class ServerTest(unittest.TestCase):
         self.join_scans()
         self.assertEqual(self.stubs.runs[-1]["only"], ["Home"])
 
-    def test_failed_action_no_rescan(self):
+    def stub_git_activity(self, running):
+        self.stubs.actions.git_processes = lambda: []
+        self.stubs.actions.repo_activity = lambda *a, **kw: dict(gc_running=running, fetch_running=False,
+                                                               running=["git gc"] if running else [])
+        self.stubs.actions.available = lambda n: [dict(A_GC, blocked="busy" if n["details"]["gc_running"] else None)]
+
+    def test_cached_git_activity(self):
+        cached = fixture()
+        cached["bazel"] = {}
+        self.stubs.scanner.load_cache = lambda: cached
+        for running in (True, False):
+            self.stub_git_activity(running)
+            self.app.load_cache()
+            repo = cached["git_repos"][0]
+            node = self.find(self.GIT, "Home")
+            for details in (repo, node["details"]):
+                self.assertEqual(details["gc_running"], running)
+            for entry in (repo, node):
+                self.assertEqual(bool(entry["actions"][0]["blocked"]), running)
+
+    def test_gc_timeout_refreshes_activity_and_rescans(self):
+        self.stub_git_activity(False)
+        self.app.result["git_repos"][0]["gc_running"] = True
+        self.stubs.action_result = {"ok": False, "error": "timed out after 7200 s", "freed": 100}
+        status, j = self.act("git_gc")
+        self.assertEqual(status, 202)
+        self.assertTrue(self.wait_for(lambda: self.app.rescan_log == [["Home"]]))
+        self.assertEqual(self.app.job_by_id(j["job"]["id"])["state"], "failed")
+        self.assertFalse(self.app.result["git_repos"][0]["gc_running"])
+        self.assertEqual(self.find(self.GIT, "Home")["size"], 8000)
+
+    def test_failed_git_actions_rescan(self):
+        self.stub_git_activity(True)
         self.stubs.action_result = {"ok": False, "error": "gc is running", "freed": 0, "details": None}
         status, j = self.act("git_delete_temp_packs")
         self.assertEqual(status, 500)
         self.assertEqual(j["error"], "gc is running")
         self.assertEqual(j["job"]["state"], "failed")
         self.assertEqual(self.find(self.GIT, "Home")["size"], 8000)
-        self.assertEqual(self.app.rescan_log, [])
+        self.assertEqual(self.app.rescan_log, [["Home"]])
+        self.join_scans()
         def boom(*a, **kw):
             raise OSError("lsof missing")
         self.stubs.actions.run = boom
         status, j = self.act("git_worktree_prune")
         self.assertEqual(status, 500)
         self.assertIn("lsof missing", j["error"])
-        self.assertEqual(self.stubs.runs, [])
+        self.assertEqual(self.app.rescan_log, [["Home"], ["Home"]])
 
     # ---- iteration 3: bazel preview / actions ----
     def add_bazel(self, with_node=False):

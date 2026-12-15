@@ -145,6 +145,10 @@ class App:
             print("librarylens: could not load scan cache: %s" % e, file=sys.stderr)
             return
         if r:
+            try:
+                self._refresh_git_activity(r)
+            except Exception as e:
+                print("librarylens: could not refresh cached Git activity: %s" % e, file=sys.stderr)
             with self.lock:
                 self.result = r
                 self.result_gen += 1
@@ -155,6 +159,32 @@ class App:
                 # background, because detectors read the filesystem.
                 threading.Thread(target=self._upgrade_cache, args=(r,), daemon=True,
                                  name="librarylens-upgrade").start()
+
+    def _refresh_git_activity(self, result: dict, path: Optional[str] = None) -> None:
+        """Refresh both the repository list and the independent tree copies in scan.json."""
+        repos = self._git_entries(result, path) if path else result.get("git_repos")
+        if not repos:
+            return
+        actions = self.mod("actions")
+        procs = actions.git_processes()
+        updates = {}
+        for repo in repos:
+            gd = repo.get("git_dir") or repo.get("repo")
+            if not gd:
+                continue
+            activity = actions.repo_activity(gd, procs, check_lsof=bool(path))
+            repo.update(activity)
+            repo["actions"] = actions.available({"kind": "git_dir", "path": gd, "details": repo})
+            updates[gd] = activity, repo["actions"]
+
+        stack = list(result.get("roots") or [])
+        while stack:
+            node = stack.pop()
+            stack.extend(node.get("children") or [])
+            if node.get("kind") == "git_dir" and node.get("path") in updates:
+                activity, descriptors = updates[node["path"]]
+                node.setdefault("details", {}).update(activity)
+                node["actions"] = descriptors
 
     def _upgrade_cache(self, r: dict) -> None:
         """Bring a cache from an older version up to the current annotations, once."""
@@ -1010,7 +1040,7 @@ class App:
             job.update(state="done" if ok else "failed", finished_at=time.time(),
                        error=None if ok else (res.get("error") or "the action failed"),
                        freed=freed, details=res.get("details"))
-        if ok:
+        if ok or job["action"].startswith("git_"):
             try:
                 self._after_action(job, freed)
             except Exception as e:  # never turn a successful action into a failed job
@@ -1032,7 +1062,14 @@ class App:
                     labels = [x.get("label") for x in covering if x.get("label")]
                     # A result swapped in while the action ran may already reflect it (if its scan
                     # walked the repo afterwards): don't subtract twice, the rescan below settles it.
-                    if self.result_gen == job.get("_gen"):
+                    if job["state"] == "failed":
+                        # A failed Git operation may have changed files. Never apply success deltas.
+                        try:
+                            self._refresh_git_activity(r, path)
+                            self.version += 1
+                        except Exception as e:
+                            warning = "refreshing Git activity failed: %s" % e
+                    elif self.result_gen == job.get("_gen"):
                         self._shrink_in_tree(path, freed)
                         self._mark_action_done(r, path, action, freed)
                         warning = self._reannotate(r)
