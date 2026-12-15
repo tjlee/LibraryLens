@@ -1749,16 +1749,39 @@ def _gc(git_dir: str, on_output, dry_run: bool = False) -> dict:
     argv = ["git", "-C", wt, "-c", "gc.worktreePruneExpire=never", "gc"]
     _emit(on_output, "$ git -C %s gc" % wt)
     rc, tail, err = _stream(argv, on_output, GC_TIMEOUT_S)
+    retried = False
+    if err == _timeout_error(GC_TIMEOUT_S):
+        timeout = 2 * GC_TIMEOUT_S
+        _emit(on_output, "git gc %s, checking whether to retry with %d s" % (err, timeout))
+        blocked = _activity_block(git_dir)
+        if not blocked:
+            packs = list_pack_dir(git_dir)
+            reason = _gc_space_reason(*gc_space(packs, git_dir), packs)
+            if reason:
+                blocked = "not enough free space: " + reason
+        if blocked:
+            err += ", retry blocked: " + blocked
+        else:
+            retried = True
+            _emit(on_output, "retrying git gc with timeout %d s" % timeout)
+            rc, tail, err = _stream(argv, on_output, timeout)
     after = _objects_size(git_dir)
     freed = max(0, before - after)
     details = {"output": tail[-50:], "objects_before": before, "objects_after": after,
                "packs_after": list_pack_dir(git_dir)["packs"]}
+    if retried:
+        details["retry_after_timeout_s"] = GC_TIMEOUT_S
+        details["retry_timeout_s"] = timeout
     if err:
         return _result(False, err, freed, details)
     if rc != 0:
         return _result(False, "git gc failed (exit %s): %s" % (rc, tail[-1] if tail else ""), freed, details)
     _emit(on_output, "done, freed %s" % human(freed))
     return _result(True, None, freed, details)
+
+
+def _timeout_error(timeout: float) -> str:
+    return "timed out after %d s" % timeout
 
 
 def _stream(argv: List[str], on_output, timeout: float) -> Tuple[Optional[int], List[str], Optional[str]]:
@@ -1810,7 +1833,7 @@ def _stream(argv: List[str], on_output, timeout: float) -> Tuple[Optional[int], 
     try:
         while True:
             if time.time() > deadline:
-                err = "timed out after %d s" % timeout
+                err = _timeout_error(timeout)
                 try:
                     os.killpg(proc.pid, 15)
                 except OSError:

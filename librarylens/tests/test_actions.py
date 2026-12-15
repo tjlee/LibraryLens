@@ -525,6 +525,19 @@ class GcTest(Base):
         self.assertIn("partial clone with %d promisor packs" % actions.PROMISOR_PACK_LIMIT,
                       gc["confirm"])
 
+    def test_gc_retry_only_once_on_timeout(self) -> None:
+        gd = make_repo(self.root, packs=2)
+        timeout = (None, [], "timed out after 7200 s")
+        for results, expected, ok in [
+            ([timeout, (0, [], None)], [7200, 14400], True),
+            ([timeout, (None, [], "timed out after 14400 s")], [7200, 14400], False),
+            ([(1, ["fatal"], None)], [7200], False),
+        ]:
+            with mock.patch.object(actions, "_stream", side_effect=results) as stream:
+                res = actions._gc(gd, None)
+                self.assertEqual([c[0][2] for c in stream.call_args_list], expected)
+                self.assertEqual(res["ok"], ok)
+
     def test_gc_blocked_while_running(self) -> None:
         gd = make_repo(self.root, packs=2)
         with open(os.path.join(gd, "gc.pid"), "w") as fh:
