@@ -66,6 +66,8 @@ button.chip { cursor: pointer; }
 .chip.job { color: var(--accent); border-color: var(--accent); }
 .spacer { flex: 1; }
 .scaninfo { text-align: right; font-size: 12px; color: var(--muted); }
+#btn-jobs { display: none; }
+#btn-jobs.on { display: inline-flex; align-items: center; gap: 6px; }
 #progress { display: none; align-items: center; gap: 10px; padding: 6px 16px; background: var(--panel2); border-bottom: 1px solid var(--border); font-size: 12px; }
 #progress.on { display: flex; }
 #progress .cur { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; direction: rtl; text-align: left; }
@@ -78,7 +80,7 @@ button.chip { cursor: pointer; }
 #banner { display: none; padding: 8px 16px; background: var(--danger-bg); color: var(--danger); border-bottom: 1px solid var(--border); }
 #banner.on { display: block; }
 
-#layout { flex: 1; display: flex; min-height: 0; }
+#layout { flex: 1; display: flex; min-height: 0; position: relative; }
 aside { width: 270px; flex: none; overflow: auto; background: var(--panel); border-right: 1px solid var(--border); padding: 8px 0 16px; }
 aside h3 { margin: 0; }
 aside h3 button { display: flex; width: 100%; justify-content: space-between; border: 0; border-radius: 0; background: none; margin-top: 8px; padding: 6px 14px 3px;
@@ -99,6 +101,9 @@ main { flex: 1; overflow: auto; padding: 12px 16px 40px; min-width: 0; }
 .tabs button { border-radius: 999px; }
 .tabs button.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
 .tabs .cnt { opacity: .75; font-size: 11.5px; margin-left: 3px; }
+.pagehead { display: flex; align-items: baseline; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; margin: 0 0 10px; }
+.pagehead h1 { margin: 0; font-size: 19px; line-height: 1.25; font-weight: 650; }
+.pagehead .summary { color: var(--muted); font-size: 12px; text-align: right; }
 .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
 .crumbs { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; flex: 1; min-width: 200px; font-size: 14px; }
 .crumbs button { border: 0; background: none; padding: 2px 6px; }
@@ -236,10 +241,30 @@ tr.actrow:hover { background: none; }
 .card td .actbtns { padding: 2px 0; }
 .bzinfo { display: flex; gap: 10px; align-items: baseline; background: var(--panel2); border-radius: 8px; padding: 8px 12px; margin-bottom: 6px; flex-wrap: wrap; }
 .bzinfo .sub { font-size: 11.5px; color: var(--muted); }
-.jobs { margin-top: 16px; }
+#activity { display: none; width: 320px; flex: none; overflow: auto; background: var(--panel); border-left: 1px solid var(--border); border-right: 0; padding: 12px; }
+#activity.on { display: block; }
+.activity-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; position: sticky; top: -12px; z-index: 2; background: var(--panel); padding: 2px 0 10px; }
+.activity-head h2 { margin: 0; font-size: 14px; }
+.activity-head .muted { font-size: 11.5px; }
+.activity-head button { border: 0; background: none; font-size: 18px; line-height: 1; padding: 4px 8px; }
 .job { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); margin-bottom: 8px; overflow: hidden; }
 .job .jh { display: flex; gap: 10px; align-items: center; padding: 7px 10px; flex-wrap: wrap; }
+.job .jh .mono { overflow-wrap: anywhere; }
 .job pre { margin: 0; padding: 8px 10px; background: var(--panel2); border-top: 1px solid var(--border); max-height: 240px; overflow: auto; font-size: 11.5px; white-space: pre-wrap; word-break: break-all; }
+
+/* Collapsible inventory sections */
+.git-expand { border: 0; background: none; padding: 1px 5px; color: var(--muted); font-size: 13px; }
+.git-expand:hover:not(:disabled) { background: var(--hover); }
+tr.actrow[hidden] { display: none; }
+.bz-card { padding: 0; }
+.bz-card > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; padding: 14px 16px; }
+.bz-card > summary::-webkit-details-marker { display: none; }
+.bz-card > summary::before { content: "▸"; color: var(--muted); transition: transform .12s ease; }
+.bz-card[open] > summary::before { transform: rotate(90deg); }
+.bz-card > summary h2 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.bz-card > summary .bz-summary-meta { color: var(--muted); font-size: 12px; margin-left: auto; text-align: right; }
+.bz-card .bz-body { border-top: 1px solid var(--border); padding: 12px 16px; }
+.bz-card .bz-body > .link { margin: 0 0 8px; }
 
 #modal-bg { position: fixed; inset: 0; background: rgba(10,15,25,.45); display: none; align-items: center; justify-content: center; z-index: 100; }
 #modal-bg.on { display: flex; }
@@ -258,7 +283,10 @@ tr.actrow:hover { background: none; }
 #toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--border); box-shadow: var(--shadow); border-radius: 10px; padding: 10px 16px; display: none; z-index: 120; max-width: 90vw; }
 #toast.on { display: block; }
 #toast.bad { color: var(--danger); }
-@media (max-width: 860px) { aside { display: none; } }
+@media (max-width: 1100px) {
+  #activity.on { position: absolute; top: 0; right: 0; bottom: 0; width: min(360px, 92vw); z-index: 20; box-shadow: var(--shadow); }
+}
+@media (max-width: 860px) { #sidebar { display: none; } }
 @media (forced-colors: active) { .seg { border: 1px solid CanvasText; } }
 </style>
 </head>
@@ -270,6 +298,7 @@ tr.actrow:hover { background: none; }
   <div class="chips" id="h-flags"></div>
   <div class="spacer"></div>
   <div class="scaninfo" id="h-scan"></div>
+  <button id="btn-jobs" type="button" aria-controls="activity" aria-expanded="false"></button>
   <button id="btn-rescan" class="primary" type="button">Rescan all</button>
 </header>
 <div id="progress" role="status" aria-live="polite"><span class="spin"></span><b id="p-phase">Scanning</b><span class="phases" id="p-steps" aria-hidden="true"></span><span class="cur mono" id="p-cur"></span><span id="p-el" class="muted"></span><button type="button" class="small" id="btn-cancel">Cancel</button></div>
@@ -277,6 +306,10 @@ tr.actrow:hover { background: none; }
 <div id="layout">
   <aside id="sidebar" aria-label="Scanned locations"></aside>
   <main id="main"></main>
+  <aside id="activity" aria-label="Background actions">
+    <div class="activity-head"><div><h2>Actions</h2><div id="jobs-meta" class="muted"></div></div><button id="jobs-close" type="button" aria-label="Hide actions">×</button></div>
+    <div id="jobs"></div>
+  </aside>
 </div>
 <div id="tip"></div>
 <div id="modal-bg"><div id="modal" role="dialog" aria-modal="true" aria-labelledby="m-title"></div></div>
@@ -332,6 +365,9 @@ let diskSel = null;        // selected disk segment key
 const SORT = { folders: { k: "size", d: -1 }, top: { k: "size", d: -1 }, big: { k: "size", d: -1 }, git: { k: "size", d: -1 } };
 let filterText = "", onlyCand = false, colorBy = "safety";
 let showAll = false;
+let jobsPanelOpen = false;
+const gitExpanded = new Set();
+const bazelExpanded = new Set();
 let rows = [];             // rows currently rendered in the table (objects)
 let modalState = null;
 let pollTimer = null, jobTimer = null;
@@ -572,7 +608,9 @@ async function pollJobs() {
   const j = await api("GET", "/api/jobs");
   if (!Array.isArray(j)) { jobTimer = setTimeout(pollJobs, 2000); return; }
   const before = new Map(JOBS.map((x) => [x.id, x.state]));
+  const wasRunning = JOBS.some((x) => x.state === "running");
   JOBS = j;
+  if (!wasRunning && JOBS.some((x) => x.state === "running")) jobsPanelOpen = true;
   let finished = false;
   for (const x of JOBS) {
     if (before.get(x.id) === "running" && x.state !== "running") {
@@ -680,6 +718,9 @@ function toolsHtml(withCand) {
   return `<input type="search" id="filter" placeholder="Filter…  ( / )" value="${esc(filterText)}" aria-label="Filter">` +
     (withCand ? `<label class="toggle"><input type="checkbox" id="onlycand"${onlyCand ? " checked" : ""}> Only candidates</label>` : "");
 }
+function pageHead(title, summary) {
+  return `<div class="pagehead"><h1>${esc(title)}</h1>${summary ? `<div class="summary">${summary}</div>` : ""}</div>`;
+}
 function renderMain() {
   const m = $("#main");
   syncHash();
@@ -769,8 +810,8 @@ function renderDisk(m) {
   const actRec = sm.actions_reclaimable || 0;
   const unacc = sm.unaccounted != null ? sm.unaccounted : (segs.find((s) => s.g === "unaccounted") || {}).size;
   const tile = (lbl, val, sub, cls) => `<div class="tile"><div class="lbl">${esc(lbl)}</div><div class="val ${cls || ""}">${val}</div>${sub ? `<div class="sub">${sub}</div>` : ""}</div>`;
-  let h = tabsHtml();
-  h += `<div class="card"><h2>Disk <span class="muted">${dk.data_volume && dk.data_volume.name ? "· APFS container with “" + esc(dk.data_volume.name) + "”" : ""}${DISK && DISK.stale ? " · live disk info unavailable, showing the scan’s copy" : ""}</span></h2>
+  let h = tabsHtml() + pageHead("Disk", `${dk.data_volume && dk.data_volume.name ? "APFS container with “" + esc(dk.data_volume.name) + "”" : ""}${DISK && DISK.stale ? (dk.data_volume && dk.data_volume.name ? " · " : "") + "Live disk info unavailable; showing the scan’s copy" : ""}`);
+  h += `<div class="card">
     <div class="tiles">
       ${tile("Container size", esc(fmtSize(c.size)), dk.data_volume && dk.data_volume.used != null ? "Data volume uses " + esc(fmtSize(dk.data_volume.used)) : "")}
       ${tile("Used", esc(fmtSize(c.used)), c.size ? esc(fmtPct(c.used / c.size * 100)) + " of the container" : "")}
@@ -879,7 +920,7 @@ function renderFolders(m) {
   const root = nav.length ? nav[0] : null;
   const info = nav.length ? `<span class="muted">${esc(fmtSize(cur.size))} · ${esc(fmtNum(cur.files))} files${cur._rc ? ` · <span style="color:var(--safe)">${esc(fmtSize(cur._rc))} likely reclaimable</span>` : ""}</span>` : "";
   const rescan = root ? `<button type="button" class="small" data-rescan="${esc(root.label)}" data-needs-idle title="Rescan only ${esc(root.label)}${root.scanned_at ? " (scanned " + esc(ago(root.scanned_at)) + ")" : ""}">⟳ Rescan ${esc(root.label)}</button>` : "";
-  m.innerHTML = tabsHtml() + `<div class="toolbar">${up}<div class="crumbs">${crumbs}</div>${info}${rescan}
+  m.innerHTML = tabsHtml() + pageHead("Folders", "Browse scanned locations and drill into their contents") + `<div class="toolbar">${up}<div class="crumbs">${crumbs}</div>${info}${rescan}
     <select id="colorby" aria-label="Color treemap by"><option value="safety"${colorBy === "safety" ? " selected" : ""}>Color: safety</option><option value="flag"${colorBy === "flag" ? " selected" : ""}>Color: flag</option></select>${toolsHtml(true)}</div>
     <div id="treemap" aria-label="Treemap"></div><div class="legend" id="legend"></div><div id="tablewrap" class="tablewrap"></div>`;
   bindTools(() => { renderTreemap(); renderTable(); });
@@ -1113,7 +1154,7 @@ function renderTable() {
 
 // ---------- candidates tab ----------
 function renderTopView(m) {
-  m.innerHTML = tabsHtml() + `<div class="toolbar"><div class="crumbs"><span class="here">Biggest likely-reclaimable items</span></div>${toolsHtml(false)}</div><div id="tablewrap" class="tablewrap"></div>`;
+  m.innerHTML = tabsHtml() + pageHead("Candidates", "Biggest likely-reclaimable items") + `<div class="toolbar">${toolsHtml(false)}</div><div id="tablewrap" class="tablewrap"></div>`;
   bindTools(renderTop);
   renderTop();
 }
@@ -1170,7 +1211,8 @@ function bigRowHtml(r, i, maxSize) {
 }
 function renderBig(m) {
   const all = DATA.big_files || [];
-  m.innerHTML = tabsHtml() + `<div class="toolbar"><div class="crumbs"><span class="here">Biggest files</span><span class="muted" style="margin-left:8px">${all.length ? all.length + " files ≥ " + esc(fmtSize(Math.min(...all.map((x) => x.size || 0)))) + " · " + esc(fmtSize(all.reduce((s, x) => s + (x.size || 0), 0))) + " in total" : ""}</span></div>${toolsHtml(false)}</div><div id="tablewrap" class="tablewrap"></div>`;
+  const summary = all.length ? `${all.length} files ≥ ${esc(fmtSize(Math.min(...all.map((x) => x.size || 0))))} · ${esc(fmtSize(all.reduce((s, x) => s + (x.size || 0), 0)))} total` : "";
+  m.innerHTML = tabsHtml() + pageHead("Big files", summary) + `<div class="toolbar">${toolsHtml(false)}</div><div id="tablewrap" class="tablewrap"></div>`;
   bindTools(renderBigTable);
   renderBigTable();
 }
@@ -1212,8 +1254,10 @@ function gitRowHtml(r, i) {
   // a partial clone that was never repacked: the pack count is the problem, not the bytes
   const promisor = g.promisor_overdue ? `<span class="badge" style="color:var(--caution)" title="${esc(fmtNum(g.promisor_packs) + " promisor packs. Every lazy fetch of a partial clone writes one more and only a repack merges them, so any lookup of an object that is not here walks all of them.")}">not repacked</span>` : "";
   const job = JOBS.find((j) => j.state === "running" && (j.path === r.apath || j.path === g.path));
+  const expanded = gitExpanded.has(g.path);
+  const descs = r.descs || [];
   let h = `<tr data-i="${i}" class="drill" tabindex="0">
-    <td><div class="name"><div class="n1"><span class="ico">⎇</span><span class="t" title="${esc(tilde(g.path))}">${esc(baseName(g.path))}</span>${g.bare ? '<span class="badge">bare</span>' : ""}${promisor}${run}${job ? `<span class="badge run">${esc(job.label || job.action)} running</span>` : ""}</div><div class="reason mono">${esc(tilde(g.path))}</div></div></td>
+    <td><div class="name"><div class="n1"><button type="button" class="git-expand" data-git-toggle="${esc(g.path)}" aria-expanded="${expanded}" aria-label="${expanded ? "Collapse" : "Expand"} ${descs.length} cleanup action${descs.length === 1 ? "" : "s"} for ${esc(baseName(g.path))}">${expanded ? "▾" : "▸"}</button><span class="ico">⎇</span><span class="t" title="${esc(tilde(g.path))}">${esc(baseName(g.path))}</span>${descs.length ? `<span class="badge">${descs.length} action${descs.length === 1 ? "" : "s"}</span>` : '<span class="faint">no actions</span>'}${g.bare ? '<span class="badge">bare</span>' : ""}${promisor}${run}${job ? `<span class="badge run">${esc(job.label || job.action)} running</span>` : ""}</div><div class="reason mono">${esc(tilde(g.path))}</div></div></td>
     <td class="num"><b>${esc(fmtSize(g.size))}</b></td>
     <td class="num">${esc(fmtNum(g.packs))}${g.pack_size != null ? `<div class="faint">${esc(fmtSize(g.pack_size))}</div>` : ""}${g.promisor_packs ? `<div class="faint"${g.promisor_overdue ? ' style="color:var(--caution)"' : ""}>${esc(fmtNum(g.promisor_packs))} promisor</div>` : ""}</td>
     <td class="num">${esc(fmtSize(g.largest_pack))}</td>
@@ -1221,8 +1265,7 @@ function gitRowHtml(r, i) {
     <td class="num"${g.loose_estimated ? ' title="estimated from a sample"' : ""}>${g.loose_estimated && g.loose_size != null ? "~" : ""}${esc(fmtSize(g.loose_size))}<div class="faint">${esc(fmtNum(g.loose_count))}</div></td>
     <td class="num" ${pw.length ? `title="${esc(pw.map(tilde).join("\n"))}"` : ""}>${esc(fmtNum(pw.length))}${g.worktrees != null ? `<div class="faint">of ${esc(fmtNum(g.worktrees))}</div>` : ""}</td>
     <td class="muted" title="${g.last_commit ? esc(new Date(g.last_commit * 1000).toLocaleString()) : ""}">${esc(ago(g.last_commit))}</td></tr>`;
-  const descs = r.descs || [];
-  h += `<tr class="actrow"><td colspan="${GIT_COLS.length}"><div class="actbtns">` + (descs.length ? descs.map((d) =>
+  if (expanded) h += `<tr class="actrow" data-i="${i}"><td colspan="${GIT_COLS.length}"><div class="actbtns">` + (descs.length ? descs.map((d) =>
     `<button type="button" class="actbtn ${esc(d.safety || "")}" data-act="action" data-row="${i}" data-aid="${esc(d.id)}"${d.blocked || job ? " disabled" : ""} title="${esc(d.blocked ? "Blocked: " + d.blocked : job ? "Another action is running" : d.confirm || "")}">
       <span class="al">${esc(d.label || d.id)}</span><span class="as">${esc(freesTxt(d))}${d.background ? " · runs in background" : ""}</span>${d.blocked ? `<span class="blockmsg">Blocked: ${esc(d.blocked)}</span>` : ""}</button>`).join("")
     : `<span class="faint">No cleanup actions for this repository.</span>`) + `</div></td></tr>`;
@@ -1231,8 +1274,9 @@ function gitRowHtml(r, i) {
 function renderGit(m) {
   const repos = DATA.git_repos || [];
   const garbage = repos.reduce((s, g) => s + (g.garbage_size || 0), 0);
-  m.innerHTML = tabsHtml() + `<div class="toolbar"><div class="crumbs"><span class="here">Git repositories</span><span class="muted" style="margin-left:8px">${repos.length ? repos.length + " repos · .git total " + esc(fmtSize(repos.reduce((s, g) => s + (g.size || 0), 0))) + (garbage ? " · " + esc(fmtSize(garbage)) + " garbage" : "") : ""}</span></div>${toolsHtml(false)}</div>
-    <div id="tablewrap" class="tablewrap"></div><div class="jobs" id="jobs"></div>`;
+  const summary = repos.length ? `${repos.length} repos · .git ${esc(fmtSize(repos.reduce((s, g) => s + (g.size || 0), 0)))} total${garbage ? " · " + esc(fmtSize(garbage)) + " garbage" : ""}` : "";
+  m.innerHTML = tabsHtml() + pageHead("Git repositories", summary) + `<div class="toolbar">${toolsHtml(false)}</div>
+    <div id="tablewrap" class="tablewrap"></div>`;
   bindTools(renderGitTable);
   renderGitTable();
   renderJobs();
@@ -1348,16 +1392,16 @@ function bzCard(e) {
   const tile = (lbl, val, sub, cls) => `<div class="tile"><div class="lbl">${esc(lbl)}</div><div class="val ${cls || ""}">${val}</div>${sub ? `<div class="sub">${sub}</div>` : ""}</div>`;
   const sub = [["workspace gone", cnt("dead")], ["stale", cnt("stale")], ["running", cnt("running")]]
     .filter((x) => x[1]).map((x) => x[1] + " " + x[0]).join(" · ");
-  return `<div class="card">
-    <h2><button type="button" class="link" data-loc="${esc(e.path)}" title="Show this folder in the Folders tab">${esc(tilde(e.path))}</button>
-      <span class="muted">· ${bzSize(e)}${e.root ? " · in " + esc(e.root) : ""}</span></h2>
+  return `<details class="card bz-card" data-bazel-path="${esc(e.path)}"${bazelExpanded.has(e.path) ? " open" : ""}>
+    <summary><h2>${esc(tilde(e.path))}</h2><span class="bz-summary-meta">${bzSize(e)} · ${bs.length} output bases · ${esc(fmtSize(e.reclaimable || 0))} reclaimable</span></summary>
+    <div class="bz-body"><button type="button" class="link" data-loc="${esc(e.path)}" title="Show this folder in the Folders tab">Open in Folders →</button>
     <div class="tiles">
       ${tile("Output bases", esc(fmtNum(bs.length)), esc(sub))}
       ${tile("Install bases", esc(fmtNum((e.install_bases || []).length)), "")}
       ${tile("Reclaimable now", esc(fmtSize(e.reclaimable || 0)), e.reclaimable_estimated ? "plus up to ~" + esc(fmtSize(e.reclaimable_estimated)) + " estimated" : "", "green")}
       ${tile("Bazel servers", esc(fmtNum(srv.length)), srv.length ? esc(srv.map((s) => "pid " + s.pid).join(", ")) : "none running")}
     </div>
-    ${bzBases(e)}${bzInstalls(e)}${bzRepoCache(e)}${bzDiskCaches(e)}</div>`;
+    ${bzBases(e)}${bzInstalls(e)}${bzRepoCache(e)}${bzDiskCaches(e)}</div></details>`;
 }
 function renderBazel(m) {
   const list = DATA.bazel || [];
@@ -1366,9 +1410,8 @@ function renderBazel(m) {
   const recEst = list.reduce((s, e) => s + (e.reclaimable_estimated || 0), 0);
   const info = list.length ? `${list.length} output_user_root${list.length > 1 ? "s" : ""} · ${fmtSize(total)}` +
     (rec || recEst ? ` · ${fmtSize(rec)}${recEst ? " + up to ~" + fmtSize(recEst) : ""} reclaimable now` : "") : "";
-  m.innerHTML = tabsHtml() + `<div class="toolbar"><div class="crumbs"><span class="here">Bazel</span><span class="muted" style="margin-left:8px">${esc(info)}</span></div></div>
-    <div id="bazelwrap"></div><div class="jobs" id="jobs"></div>`;
-  renderJobs();   // fills #jobs and renders the cards with the current job state (see renderJobs)
+  m.innerHTML = tabsHtml() + pageHead("Bazel", esc(info)) + `<div id="bazelwrap"></div>`;
+  renderJobs();
 }
 function renderBazelBody() {
   const el = $("#bazelwrap");
@@ -1383,19 +1426,35 @@ function renderBazelBody() {
     return;
   }
   el.innerHTML = err + list.map(bzCard).join("");
+  el.querySelectorAll("details.bz-card").forEach((card) => card.addEventListener("toggle", () => {
+    const path = card.dataset.bazelPath;
+    if (card.open) bazelExpanded.add(path);
+    else bazelExpanded.delete(path);
+  }));
 }
 
 function renderJobs() {
   const el = $("#jobs");
-  if (!el) return;
+  const panel = $("#activity");
+  const toggle = $("#btn-jobs");
+  if (!el || !panel || !toggle) return;
   if (view === "git") {
     // refresh the action buttons' running/disabled state without losing scroll position
     const tw = $("#tablewrap"); if (tw && DATA && rows.length && rows[0].git) { const s = $("#main").scrollTop; renderGitTable(); $("#main").scrollTop = s; }
   } else if (view === "bazel" && $("#bazelwrap")) {
     const s = $("#main").scrollTop; renderBazelBody(); $("#main").scrollTop = s;
   }
-  if (!JOBS.length) { el.innerHTML = ""; return; }
-  el.innerHTML = `<h3 style="margin:0 0 8px;font-size:13px">Actions</h3>` + JOBS.slice(0, 10).map((j) => {
+  const running = JOBS.filter((j) => j.state === "running");
+  const recent = JOBS.filter((j) => j.state !== "running").slice(0, 3);
+  const visible = running.concat(recent);
+  const open = jobsPanelOpen && visible.length > 0;
+  panel.classList.toggle("on", open);
+  toggle.classList.toggle("on", visible.length > 0);
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.innerHTML = `${running.length ? `<span class="spin" style="width:11px;height:11px"></span>` : ""}Actions${running.length ? ` · ${running.length}` : ""}`;
+  $("#jobs-meta").textContent = running.length ? `${running.length} running${recent.length ? ` · ${recent.length} recent` : ""}` : `${recent.length} recent`;
+  if (!visible.length) { el.innerHTML = ""; return; }
+  el.innerHTML = visible.map((j) => {
     const dur = j.finished_at ? fmtDuration(j.finished_at - j.started_at) : fmtDuration(Date.now() / 1000 - j.started_at);
     return `<div class="job"><div class="jh"><span class="pill ${esc(j.state)}">${j.state === "running" ? "running" : j.state === "done" ? "done" : "failed"}</span><b>${esc(j.label || j.action)}</b><span class="mono muted">${esc(tilde(j.path))}</span><span class="spacer"></span>
       <span class="muted">${esc(ago(j.started_at))} · ${esc(dur)}</span>${j.freed ? `<span style="color:var(--safe)">freed ${esc(fmtSize(j.freed))}</span>` : ""}${j.rescan && j.rescan.length ? `<span class="muted">rescan: ${esc(j.rescan.join(", "))}</span>` : ""}</div>
@@ -1425,10 +1484,11 @@ async function loadDocker(fresh) {
 }
 function renderDocker(m) {
   const d = DOCKER;
-  let h = tabsHtml() + `<div class="toolbar"><div class="crumbs"><span class="here">Docker Desktop</span></div><button type="button" class="small" data-docker-refresh>⟳ Refresh</button></div>`;
+  const dockerSummary = d && d.state ? (DOCKER_STATE[d.state] || ["", d.state, ""])[1] : "Engine health and Docker disk usage";
+  let h = tabsHtml() + pageHead("Docker Desktop", esc(dockerSummary)) + `<div class="toolbar"><button type="button" class="small" data-docker-refresh>⟳ Refresh</button></div>`;
   if (!d) { if (!dockerLoading) setTimeout(loadDocker, 0);
-    m.innerHTML = h + `<div class="card"><p class="muted">Asking Docker… (up to a few seconds when its engine hangs)</p></div><div class="jobs" id="jobs"></div>`; renderJobs(); return; }
-  if (d.error) { m.innerHTML = h + `<div class="card"><p class="err">${esc(d.error)}</p></div><div class="jobs" id="jobs"></div>`; renderJobs(); return; }
+    m.innerHTML = h + `<div class="card"><p class="muted">Asking Docker… (up to a few seconds when its engine hangs)</p></div>`; renderJobs(); return; }
+  if (d.error) { m.innerHTML = h + `<div class="card"><p class="err">${esc(d.error)}</p></div>`; renderJobs(); return; }
   const s = DOCKER_STATE[d.state] || ["", d.state, ""];
   const raw = d.raw || {}, df = d.df || {};
   const tile = (l, v, sub) => `<div class="tile"><div class="lbl">${esc(l)}</div><div class="val">${v}</div><div class="sub">${sub || ""}</div></div>`;
@@ -1454,7 +1514,7 @@ function renderDocker(m) {
   h += `<div class="card"><h2>Actions</h2><div class="actbtns" style="padding-left:0">` + (d.actions || []).map((a) =>
     `<button type="button" class="actbtn ${esc(a.safety || "")}" data-docker-act="${esc(a.id)}"${a.blocked || job ? " disabled" : ""} title="${esc(a.blocked ? "Blocked: " + a.blocked : job ? "Another Docker action is running" : a.confirm || "")}">
       <span class="al">${esc(a.label)}</span><span class="as">${a.id === "docker_restart" ? "stops containers · takes a minute or two" : esc(freesTxt(a))}</span>${a.blocked ? `<span class="blockmsg">Blocked: ${esc(a.blocked)}</span>` : ""}</button>`).join("") +
-    `</div><p class="faint" style="margin:8px 0 0;font-size:11.5px">Space freed inside Docker returns to the Mac as Docker trims its disk image (Docker.raw), usually within a minute.</p></div><div class="jobs" id="jobs"></div>`;
+    `</div><p class="faint" style="margin:8px 0 0;font-size:11.5px">Space freed inside Docker returns to the Mac as Docker trims its disk image (Docker.raw), usually within a minute.</p>    </div>`;
   m.innerHTML = h;
   renderJobs();
 }
@@ -1672,6 +1732,9 @@ async function doAction(s) {
 // ---------- events ----------
 document.addEventListener("click", (e) => {
   const t = e.target;
+  const jobsToggle = t.closest("#btn-jobs");
+  if (jobsToggle) { jobsPanelOpen = !jobsPanelOpen; renderJobs(); return; }
+  if (t.closest("#jobs-close")) { jobsPanelOpen = false; renderJobs(); return; }
   const go = t.closest("[data-go]");
   if (go) { view = go.dataset.go; renderMain(); renderSidebar(); return; }
   const vb = t.closest("[data-view]");
@@ -1701,6 +1764,13 @@ document.addEventListener("click", (e) => {
   if (lc) { showPath(lc.dataset.loc); return; }
   const th = t.closest("th[data-sort]");
   if (th) { toggleSort(th.dataset.sort); return; }
+  const gitToggle = t.closest("[data-git-toggle]");
+  if (gitToggle) {
+    const path = gitToggle.dataset.gitToggle;
+    if (gitExpanded.has(path)) gitExpanded.delete(path); else gitExpanded.add(path);
+    const s = $("#main").scrollTop; renderGitTable(); $("#main").scrollTop = s;
+    return;
+  }
   const tr = t.closest("#tablewrap tbody tr[data-i], #tablewrap tbody tr.actrow");
   if (tr) {
     const btn = t.closest("button[data-act]");
