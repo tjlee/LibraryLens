@@ -1,6 +1,6 @@
 # Next iteration — recurring cleanup and a durable session
 
-1. Build a report from ~/.librarylens/actions.log grouped by action and normalized path.
+1. **Implemented** in `python3 -m librarylens history [--json]`. Build a report from ~/.librarylens/actions.log grouped by action and normalized path.
    Recognize Trash records without an action field. Exclude previews and count only
    completed operations for success rates. Flag unmatched starts separately.
    Show last cleanup, distinct days, typical interval, total and average bytes freed,

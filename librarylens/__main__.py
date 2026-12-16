@@ -1,4 +1,4 @@
-"""CLI entry point: `python3 -m librarylens serve`, `scan` or `docker`."""
+"""CLI entry point: `python3 -m librarylens serve`, `scan`, `history`, `bazel` or `docker`."""
 
 from __future__ import annotations
 
@@ -276,6 +276,41 @@ def docker_cmd(cmd: str, yes: bool) -> int:
     return 0
 
 
+def history_report(as_json: bool) -> int:
+    import json
+    from . import actions, history
+
+    try:
+        with open(actions.ACTIONS_LOG, "rb") as log:
+            report = history.summarize(log)
+    except FileNotFoundError:
+        report = history.summarize([])
+    except OSError as exc:
+        print(f"Cannot read action history: {exc}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"{len(report['groups'])} targets, {report['previews']} previews excluded, "
+          f"{report['skipped']} invalid records skipped")
+    for row in report["groups"]:
+        print(f"\n{row['action']}  {row['path']}")
+        rate = row["success_rate"]
+        percent = f" ({rate:.0%})" if rate is not None else ""
+        print(f"  {row['successes']}/{row['attempts']} succeeded{percent}, {row['retries']} retries")
+        if row["last_success"]:
+            gap = row["median_gap_days"]
+            interval = f", median gap {gap:g} days" if gap is not None else ""
+            print(f"  Last success {row['last_success']}, {row['successful_days']} distinct days{interval}")
+        if row["total_bytes"] is not None:
+            print(f"  {human(row['total_bytes'])} {row['byte_metric']}, mean {human(row['mean_bytes'])}")
+        for error, count in row["errors"].items():
+            print(f"  {count} × {error}")
+        for stamp in row["unmatched_starts"]:
+            print(f"  Start without completion: {stamp}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="librarylens", description=__doc__)
     sub = p.add_subparsers(dest="cmd")
@@ -300,7 +335,12 @@ def main(argv: list[str] | None = None) -> int:
     dk = sub.add_parser("docker", help="Docker Desktop health, restart and cleanup")
     dk.add_argument("what", nargs="?", default="status", choices=["status"] + list(DOCKER_CMDS))
     dk.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    history = sub.add_parser("history", help="summarize cleanup history by action and path")
+    history.add_argument("--json", action="store_true", help="print machine-readable statistics")
     args = p.parse_args(argv)
+
+    if args.cmd == "history":
+        return history_report(args.json)
 
     if args.cmd == "bazel":
         return bazel_command(args)

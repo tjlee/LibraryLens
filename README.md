@@ -111,10 +111,17 @@ location is also rescanned in the background.
 ```bash
 python3 -m librarylens                          # same as `serve`
 python3 -m librarylens serve [--port 8765] [--no-browser]
+python3 -m librarylens history [--json]
 python3 -m librarylens scan [--top 30] [--depth 3] [--cached] [-q]
 python3 -m librarylens bazel [--cached] [--apply] [--yes] [--stale-days 30] [--cache-age 60]
 python3 -m librarylens docker [status | restart | prune-build | prune-images | prune-images-all | prune-containers] [-y]
 ```
+
+`history` reads `~/.librarylens/actions.log` without scanning or running cleanup. It groups
+actions by target (using the Git directory when recorded), sorted by distinct successful days.
+Intervals use local calendar days. Byte totals and means use successful records with known
+sizes. Trash sizes are reported separately. Previews and unmatched starts do not affect success
+rates. Start matching is approximate because the log lacks job IDs. Use `--json` for automation.
 
 `serve` starts the browser UI. If the port is taken, it tries the next nine. `--no-browser`
 prints the URL without opening it.
