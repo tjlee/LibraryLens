@@ -118,6 +118,22 @@ def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) 
 (Iteration 2+: `server.py` also imports `pipeline`, `actions` and `disk`, all lazily through
 `App.mod(name)`, which is what lets tests inject stubs with `App(modules={...})`.)
 
+The browser API also exposes:
+```text
+GET /api/history
+  -> {"scan": {"previous": Snapshot | null, "current": Snapshot | null},
+      "actions": [ActionLogEntry, ...], "error": str | null}
+```
+`Snapshot` contains `scanned_at`, `duration_s`, `total`, `reclaimable`, and compact `roots`,
+`git_repos`, and `top_candidates` arrays. Action entries are the original JSON objects from
+`actions.log`, newest first, limited to 100 entries and the last 1 MiB of the log. `error` reports
+scan-history persistence/read failures; an unreadable or malformed action log returns HTTP 500.
+
+`serve()` persists scan comparisons in `~/.librarylens/scan-history.json` using an atomic replace.
+The file contains `{"version": 1, "previous": Snapshot | null, "current": Snapshot | null}`;
+successful full and partial scans update it with the complete resulting scan, while cancelled or
+failed scans do not. Existing caches establish a baseline when no history file exists.
+
 ---
 
 # Iteration 2 — whole disk, detectors, git cleanup

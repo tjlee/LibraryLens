@@ -6,6 +6,7 @@ import http.client
 import json
 import socket
 import threading
+import tempfile
 import time
 import types
 import unittest
@@ -416,6 +417,57 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((status, j), (200, {"status": "none"}))
         status, j = self.jreq("GET", "/api/status")
         self.assertFalse(j["has_result"])
+
+    def test_get_history_returns_newest_actions_first_and_limits_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.app.action_log_path = directory + "/actions.log"
+            with open(self.app.action_log_path, "w", encoding="utf-8") as f:
+                for i in range(102):
+                    f.write(json.dumps({"index": i, "ok": True}) + "\n")
+            self.app.scan_history = {
+                "previous": {"scanned_at": 1.0},
+                "current": {"scanned_at": 2.0},
+            }
+
+            status, result = self.jreq("GET", "/api/history")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(result["scan"]["previous"]["scanned_at"], 1.0)
+        self.assertEqual(len(result["actions"]), server.MAX_ACTION_HISTORY)
+        self.assertEqual(result["actions"][0]["index"], 101)
+        self.assertEqual(result["actions"][-1]["index"], 2)
+        self.assertIsNone(result["error"])
+
+    def test_get_history_reports_corrupt_action_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.app.action_log_path = directory + "/actions.log"
+            with open(self.app.action_log_path, "w", encoding="utf-8") as f:
+                f.write("not-json\n")
+
+            status, result = self.jreq("GET", "/api/history")
+
+        self.assertEqual(status, 500)
+        self.assertIn("invalid JSON", result["error"])
+
+    def test_scan_history_is_persisted_as_compact_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old = fixture()
+            old["scanned_at"] = 10.0
+            new = fixture()
+            new["scanned_at"] = 20.0
+            new["summary"]["total"] += 123
+            path = directory + "/scan-history.json"
+            app = server.App(result=old, scan_history_path=path)
+
+            app._record_scan(old, new)
+
+            with open(path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        self.assertEqual(saved["version"], 1)
+        self.assertEqual(saved["previous"]["scanned_at"], 10.0)
+        self.assertEqual(saved["current"]["scanned_at"], 20.0)
+        self.assertEqual(saved["current"]["total"], old["summary"]["total"] + 123)
+        self.assertEqual(len(saved["current"]["roots"]), len(old["roots"]))
 
     def test_trash_root_refused(self):
         for p in (L + "/Caches", L + "/Containers/com.docker.docker", L + "/Containers/"):

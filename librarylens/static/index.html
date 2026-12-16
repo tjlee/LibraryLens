@@ -255,6 +255,15 @@ tr.actrow:hover { background: none; }
 /* Collapsible inventory sections */
 .git-expand { border: 0; background: none; padding: 1px 5px; color: var(--muted); font-size: 13px; }
 .git-expand:hover:not(:disabled) { background: var(--hover); }
+.git-detail { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--panel2); }
+.git-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.git-detail-head .mono { overflow-wrap: anywhere; }
+.git-detail .tiles { margin: 0 0 10px; }
+.git-detail h3 { margin: 10px 0 4px; font-size: 13px; }
+.git-detail .actbtns { padding: 2px 0 0; }
+.git-worktrees { margin: 8px 0 0; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.history-up { color: var(--caution) !important; }
+.history-down { color: var(--safe) !important; }
 tr.actrow[hidden] { display: none; }
 .bz-card { padding: 0; }
 .bz-card > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; padding: 14px 16px; }
@@ -348,9 +357,12 @@ const PHASES = [["scan", "Scanning"], ["disk", "Reading disk layout"], ["apps", 
 const LOCK_MSG = "partially unreadable — grant Full Disk Access to Terminal";
 const GIT_MSG = "Inside a git repository's .git folder — use the git cleanup actions (Git repos tab) instead";
 const ROW_LIMIT = 400;
-const VIEWS = [["disk", "Disk"], ["folders", "Folders"], ["big", "Big files"], ["git", "Git repos"], ["bazel", "Bazel"], ["docker", "Docker"], ["top", "Candidates"]];
+const VIEWS = [["disk", "Disk"], ["folders", "Folders"], ["big", "Big files"], ["git", "Git repos"], ["bazel", "Bazel"], ["docker", "Docker"], ["top", "Candidates"], ["search", "Search"], ["history", "History"]];
 
 let DATA = null;           // ScanResult
+let HISTORY = null;
+let historyLoading = false;
+let SEARCH_INDEX = [];
 let STATUS = null;         // last /api/status
 let DISK = null;           // live /api/disk
 let JOBS = [];             // /api/jobs
@@ -362,7 +374,7 @@ let nav = [];              // stack of nodes; [] = all locations
 let view = "disk";
 let groupFilter = null;    // Folders overview restricted to one sidebar group
 let diskSel = null;        // selected disk segment key
-const SORT = { folders: { k: "size", d: -1 }, top: { k: "size", d: -1 }, big: { k: "size", d: -1 }, git: { k: "size", d: -1 } };
+const SORT = { folders: { k: "size", d: -1 }, top: { k: "size", d: -1 }, big: { k: "size", d: -1 }, git: { k: "size", d: -1 }, search: { k: "size", d: -1 } };
 let filterText = "", onlyCand = false, colorBy = "safety";
 let showAll = false;
 let jobsPanelOpen = false;
@@ -478,6 +490,58 @@ function prepare() {
     n._run = run;
   };
   for (const r of DATA.roots || []) walk(r, null, !!r.nested_in);
+  SEARCH_INDEX = buildSearchIndex();
+}
+function buildSearchIndex() {
+  const byPath = new Map();
+  const add = (path, name, size, kind, root, source, extra) => {
+    if (typeof path !== "string" || !path.startsWith("/")) return;
+    let r = byPath.get(path);
+    if (!r) {
+      r = { n: { path, name: name || baseName(path), size: size || 0, kind: kind || null },
+            rootLabel: root || "", sources: new Set(), gitSize: null, search: true };
+      byPath.set(path, r);
+    } else if (!r.n.kind && kind) r.n.kind = kind;
+    if (!r.rootLabel && root) r.rootLabel = root;
+    if (extra && extra.node) {
+      r.n = extra.node;
+      if (!r.rootLabel) r.rootLabel = root || "";
+    } else if (extra && extra.app && !r.n.app) r.n.app = extra.app;
+    if (source === "Git repo") r.gitSize = size || 0;
+    r.sources.add(source);
+  };
+  const walk = (n, rootLabel) => {
+    if (!n || n.synthetic || n.link_root) return;
+    add(n.path, n.name, n.size, n.kind, rootLabel, "Folder", { node: n });
+    for (const child of n.children || []) walk(child, rootLabel);
+  };
+  for (const root of DATA.roots || []) walk(root, root.label || root.name);
+  for (const repo of DATA.git_repos || []) add(repo.path, baseName(repo.path), repo.size, "git_repo", "", "Git repo");
+  for (const file of DATA.big_files || []) add(file.path, baseName(file.path), file.size, "big_file", file.root, "Big file");
+  for (const item of DATA.special || []) add(item.path, baseName(item.path), item.size, item.kind, item.root, item.kind || "Special item");
+  for (const item of (DATA.summary || {}).top_candidates || [])
+    add(item.path, item.name || baseName(item.path), item.size, item.kind, "", "Candidate");
+  for (const entry of DATA.bazel || []) {
+    add(entry.path, baseName(entry.path), entry.size, "bazel", entry.root, "Bazel");
+    for (const item of (entry.output_bases || []).concat(entry.install_bases || []))
+      add(item.path, item.workspace ? baseName(item.workspace) : baseName(item.path), item.size, "bazel", entry.root, "Bazel");
+    const cache = entry.repo_cache;
+    if (cache) {
+      add(cache.path, baseName(cache.path), cache.size, "bazel", entry.root, "Bazel");
+      for (const key of ["downloads", "contents"]) if (cache[key])
+        add(cache[key].path, key + " cache", cache[key].size, "bazel", entry.root, "Bazel");
+    }
+    for (const item of entry.disk_caches || [])
+      add(item.path, baseName(item.path), item.size, "bazel", entry.root, "Bazel");
+  }
+  return Array.from(byPath.values()).map((r) => {
+    r.source = Array.from(r.sources).join(", ");
+    const n = r.n, app = n.app && n.app.name;
+    r.searchText = [n.path, n.name, n.kind, r.rootLabel, r.source, app, n.content_type,
+      (n.flags || []).join(" ")].filter(Boolean).join(" ").toLowerCase();
+    delete r.sources;
+    return r;
+  });
 }
 // client-side approximation of insights' candidate rule (the exact list is summary.top_candidates)
 const KEEP_KINDS = new Set(["project", "git_repo", "git_dir", "user_data", "photos_library", "ios_backup"]);
@@ -574,6 +638,17 @@ async function loadScan() {
 async function loadDisk() {
   const j = await api("GET", "/api/disk");
   if (j && j._status === 200) { delete j._status; DISK = j; if (view === "disk" && DATA) renderMain(); }
+}
+async function loadHistory() {
+  if (historyLoading) return;
+  historyLoading = true;
+  const j = await api("GET", "/api/history");
+  historyLoading = false;
+  if (j && j._status === 200 && j.scan && Array.isArray(j.actions)) {
+    delete j._status;
+    HISTORY = j;
+  } else HISTORY = { scan: null, actions: [], error: (j && j.error) || "Could not load history" };
+  if (view === "history") renderMain();
 }
 async function pollStatus() {
   const s = await api("GET", "/api/status");
@@ -740,6 +815,8 @@ function renderMain() {
   else if (view === "bazel") renderBazel(m);
   else if (view === "docker") renderDocker(m);
   else if (view === "top") renderTopView(m);
+  else if (view === "search") renderSearch(m);
+  else if (view === "history") renderHistory(m);
   else renderFolders(m);
   renderProgress();
 }
@@ -1179,6 +1256,117 @@ function renderTop() {
   if (list.length) wrap.insertAdjacentHTML("afterbegin", `<p class="muted" style="margin:0 0 8px">${list.length} items, about ${esc(fmtSize(sum))} reclaimable. Rows with a blue button are cleaned up by an action instead of Move to Trash. Click a row to see it in context.</p>`);
 }
 
+// ---------- global search ----------
+const SEARCH_COLS = [["name", "Item"], ["size", "Size", "num"], ["root", "Location"], [null, "Found in"]];
+function searchRowHtml(r, i) {
+  const n = r.n;
+  return `<tr data-i="${i}" class="drill">
+    <td><div class="name"><div class="n1"><button type="button" class="link" data-loc="${esc(n.path)}">${esc(n.name || baseName(n.path))}</button>${kindBadge(n.kind)}</div><div class="reason mono">${esc(tilde(n.path))}</div></div></td>
+    <td class="num">${esc(fmtSize(n.size))}${r.gitSize != null ? `<div class="faint">.git ${esc(fmtSize(r.gitSize))}</div>` : ""}</td>
+    <td>${esc(r.rootLabel || "—")}</td><td class="muted">${esc(r.source)}</td></tr>`;
+}
+function renderSearch(m) {
+  m.innerHTML = tabsHtml() + pageHead("Search", `${fmtNum(SEARCH_INDEX.length)} measured items`) +
+    `<div class="toolbar">${toolsHtml(false)}</div><div id="tablewrap" class="tablewrap"></div>`;
+  bindTools(renderSearchResults);
+  renderSearchResults();
+}
+function renderSearchResults() {
+  const q = filterText.trim().toLowerCase();
+  const wrap = $("#tablewrap");
+  if (!q) {
+    rows = [];
+    wrap.innerHTML = `<div class="card"><p class="muted" style="margin:0">Search measured paths, folders, apps, repositories, Bazel caches, or content types.</p></div>`;
+    return;
+  }
+  const list = SEARCH_INDEX.filter((r) => r.searchText.includes(q));
+  const st = SORT.search;
+  const value = (r) => st.k === "name" ? (r.n.name || "").toLowerCase()
+    : st.k === "root" ? (r.rootLabel || "").toLowerCase() : r.n.size || 0;
+  list.sort((a, b) => {
+    const x = value(a), y = value(b);
+    return st.d * (typeof x === "string" ? x.localeCompare(y) : x - y);
+  });
+  renderRows(list, 0, "No measured items match this search", searchRowHtml, SEARCH_COLS, st);
+}
+
+// ---------- history ----------
+function historyDate(ts) {
+  return ts ? esc(new Date(ts * 1000).toLocaleString()) : "—";
+}
+function actionDate(ts) {
+  const date = new Date(ts);
+  return Number.isNaN(date.getTime()) ? String(ts || "—") : date.toLocaleString();
+}
+function compareHistoryItems(previous, current) {
+  const before = new Map((previous || []).map((x) => [x.path, x]));
+  const after = new Map((current || []).map((x) => [x.path, x]));
+  const paths = new Set([...before.keys(), ...after.keys()]);
+  return Array.from(paths).map((path) => {
+    const oldItem = before.get(path), newItem = after.get(path);
+    const oldSize = oldItem ? oldItem.size || 0 : 0, newSize = newItem ? newItem.size || 0 : 0;
+    return { path, label: (newItem || oldItem).label || baseName(path), oldSize, newSize, delta: newSize - oldSize,
+             state: !oldItem ? "New" : !newItem ? "No longer found" : "Changed" };
+  }).filter((x) => x.delta !== 0 || x.state !== "Changed")
+    .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+}
+function deltaLabel(n) { return `${n > 0 ? "+" : n < 0 ? "−" : ""}${esc(fmtSize(Math.abs(n)))}`; }
+function deltaTable(title, entries, emptyText) {
+  if (!entries.length) return `<div class="card"><h2>${esc(title)}</h2><p class="muted" style="margin:6px 0 0">${esc(emptyText)}</p></div>`;
+  return `<div class="card"><h2>${esc(title)}</h2><div class="tablewrap"><table><thead><tr><th>Item</th><th>Status</th><th class="num">Previous</th><th class="num">Current</th><th class="num">Change</th></tr></thead><tbody>` +
+    entries.slice(0, 40).map((x) => `<tr><td><button type="button" class="link" data-loc="${esc(x.path)}">${esc(x.label)}</button><div class="reason mono">${esc(tilde(x.path))}</div></td>
+      <td class="muted">${esc(x.state)}</td><td class="num">${esc(fmtSize(x.oldSize))}</td><td class="num">${esc(fmtSize(x.newSize))}</td>
+      <td class="num ${x.delta > 0 ? "history-up" : x.delta < 0 ? "history-down" : ""}">${deltaLabel(x.delta)}</td></tr>`).join("") +
+    `</tbody></table></div>${entries.length > 40 ? `<p class="muted">Showing the 40 largest changes.</p>` : ""}</div>`;
+}
+function actionHistoryHtml(entries) {
+  if (!entries.length) return `<div class="card"><h2>Actions</h2><p class="muted" style="margin:6px 0 0">No cleanup or trash actions have been logged yet.</p></div>`;
+  return `<div class="card"><h2>Recent actions</h2><div class="tablewrap"><table><thead><tr><th>When</th><th>Action</th><th>Path</th><th>Status</th><th class="num">Space</th></tr></thead><tbody>` +
+    entries.map((x) => {
+      const label = x.action || (x.method ? "Move to Trash" : "Action");
+      const state = x.phase === "start" ? "started" : x.ok === true ? "done" : x.ok === false ? "failed" : "logged";
+      let amount = "";
+      if (x.ok === true) {
+        if (x.freed != null) amount = `freed ${fmtSize(x.freed)}`;
+        else if (x.size != null) amount = `moved ${fmtSize(x.size)}`;
+      }
+      const path = x.path ? `<button type="button" class="link mono" data-loc="${esc(x.path)}">${esc(tilde(x.path))}</button>` : "—";
+      const note = x.error || x.warning || x.method || "";
+      return `<tr><td class="muted nowrap">${esc(actionDate(x.ts))}</td><td>${esc(label)}${note ? `<div class="faint">${esc(note)}</div>` : ""}</td>
+        <td>${path}</td><td><span class="pill ${state === "done" ? "done" : state === "failed" ? "failed" : state === "started" ? "running" : ""}">${esc(state)}</span></td>
+        <td class="num">${esc(amount)}</td></tr>`;
+    }).join("") + `</tbody></table></div></div>`;
+}
+function renderHistory(m) {
+  m.innerHTML = tabsHtml() + pageHead("History", "Scan changes and recent cleanup activity") +
+    `<div class="toolbar"><button type="button" class="small" data-history-refresh>⟳ Refresh history</button></div><div id="history-content"></div>`;
+  const el = $("#history-content");
+  if (!HISTORY) {
+    el.innerHTML = `<div class="card"><p class="muted">Loading history…</p></div>`;
+    loadHistory();
+    return;
+  }
+  if (HISTORY.error) el.innerHTML = `<div class="card"><p class="err">${esc(HISTORY.error)}</p></div>`;
+  const scan = HISTORY.scan || {}, previous = scan.previous, current = scan.current;
+  if (!current) el.insertAdjacentHTML("beforeend", `<div class="card"><h2>Scan comparison</h2><p class="muted">Run a scan to establish a baseline. The next successful scan will show what changed.</p></div>`);
+  else if (!previous) el.insertAdjacentHTML("beforeend", `<div class="card"><h2>Scan comparison</h2><p class="muted">Baseline saved from ${historyDate(current.scanned_at)}. Changes will appear after the next successful scan.</p></div>`);
+  else {
+    const totalDelta = (current.total || 0) - (previous.total || 0);
+    const reclaimableDelta = (current.reclaimable || 0) - (previous.reclaimable || 0);
+    const roots = compareHistoryItems(previous.roots, current.roots);
+    const repos = compareHistoryItems(previous.git_repos, current.git_repos);
+    el.insertAdjacentHTML("beforeend", `<div class="card"><h2>Since ${historyDate(previous.scanned_at)}</h2>
+      <p class="muted" style="margin:4px 0 0">Current scan: ${historyDate(current.scanned_at)}${current.duration_s != null ? ` · ${esc(fmtDuration(current.duration_s))}` : ""}</p>
+      <div class="tiles">
+        <div class="tile"><div class="lbl">Measured total change</div><div class="val ${totalDelta > 0 ? "history-up" : totalDelta < 0 ? "history-down" : ""}">${deltaLabel(totalDelta)}</div></div>
+        <div class="tile"><div class="lbl">Reclaimable change</div><div class="val ${reclaimableDelta > 0 ? "history-up" : reclaimableDelta < 0 ? "history-down" : ""}">${deltaLabel(reclaimableDelta)}</div></div>
+      </div></div>` +
+      deltaTable("Scanned locations", roots, "No location size changes.") +
+      deltaTable("Git repositories", repos, "No repository size changes."));
+  }
+  el.insertAdjacentHTML("beforeend", actionHistoryHtml(HISTORY.actions || []));
+}
+
 // ---------- big files tab ----------
 const BIG_COLS = [["name", "File"], ["size", "Size", "num"], ["mtime", "Modified"], ["root", "Location"], [null, "Kind"], [null, "", "actions"]];
 function bigRows() {
@@ -1245,6 +1433,30 @@ function gitRows() {
     return { g, n: { path: g.path, name: baseName(g.path), size: g.size || 0 }, apath: ra.path, descs: ra.descs, git: true };
   });
 }
+function gitDetailHtml(r, i, job) {
+  const g = r.g, pw = g.prunable_worktrees || [], descs = r.descs || [];
+  const garbageCount = g.garbage_count != null ? g.garbage_count : (g.garbage_files || []).length;
+  const tile = (label, value, sub) => `<div class="tile"><div class="lbl">${esc(label)}</div><div class="val">${value}</div>${sub ? `<div class="sub">${sub}</div>` : ""}</div>`;
+  const loose = g.loose_estimated && g.loose_size != null ? "~" : "";
+  const worktrees = pw.length
+    ? `<div class="git-worktrees">Prunable: ${pw.slice(0, 5).map((p) => `<span class="mono">${esc(tilde(p))}</span>`).join(" · ")}${pw.length > 5 ? ` · and ${pw.length - 5} more` : ""}</div>`
+    : "";
+  const actions = descs.length ? descs.map((d) =>
+    `<button type="button" class="actbtn ${esc(d.safety || "")}" data-act="action" data-row="${i}" data-aid="${esc(d.id)}"${d.blocked || job ? " disabled" : ""} title="${esc(d.blocked ? "Blocked: " + d.blocked : job ? "Another action is running" : d.confirm || "")}">
+      <span class="al">${esc(d.label || d.id)}</span><span class="as">${esc(freesTxt(d))}${d.background ? " · runs in background" : ""}</span>${d.blocked ? `<span class="blockmsg">Blocked: ${esc(d.blocked)}</span>` : ""}</button>`).join("")
+    : `<span class="faint">No cleanup actions for this repository.</span>`;
+  return `<div class="git-detail">
+    <div class="git-detail-head"><div><b>Repository details</b><div class="mono muted">${esc(tilde(g.path))}</div></div><button type="button" class="small" data-loc="${esc(g.path)}">Open in Folders →</button></div>
+    <div class="tiles">
+      ${tile(".git size", esc(fmtSize(g.size)), `${esc(fmtNum(g.packs))} pack${g.packs === 1 ? "" : "s"}${g.pack_size != null ? ` · ${esc(fmtSize(g.pack_size))} packed` : ""}`)}
+      ${tile("Garbage", esc(fmtSize(g.garbage_size || 0)), `${esc(fmtNum(garbageCount))} file${garbageCount === 1 ? "" : "s"}${g.garbage_old_files != null ? ` · ${esc(fmtSize(g.garbage_old_size || 0))} older than 10 min` : ""}`)}
+      ${tile("Loose objects", `${loose}${esc(fmtSize(g.loose_size))}`, `${esc(fmtNum(g.loose_count))} object${g.loose_count === 1 ? "" : "s"}${g.loose_estimated ? " · estimated" : ""}`)}
+      ${tile("Worktrees", esc(fmtNum(g.worktrees)), `${esc(fmtNum(pw.length))} prunable`)}
+      ${tile("Last commit", esc(ago(g.last_commit)), g.last_commit ? esc(new Date(g.last_commit * 1000).toLocaleString()) : "No commit data")}
+    </div>${worktrees}
+    <h3>Git cleanup actions</h3><div class="actbtns">${actions}</div>
+  </div>`;
+}
 function gitRowHtml(r, i) {
   const g = r.g;
   const pw = g.prunable_worktrees || [];
@@ -1256,7 +1468,7 @@ function gitRowHtml(r, i) {
   const job = JOBS.find((j) => j.state === "running" && (j.path === r.apath || j.path === g.path));
   const expanded = gitExpanded.has(g.path);
   const descs = r.descs || [];
-  let h = `<tr data-i="${i}" class="drill" tabindex="0">
+  let h = `<tr data-i="${i}" class="drill">
     <td><div class="name"><div class="n1"><button type="button" class="git-expand" data-git-toggle="${esc(g.path)}" aria-expanded="${expanded}" aria-label="${expanded ? "Collapse" : "Expand"} ${descs.length} cleanup action${descs.length === 1 ? "" : "s"} for ${esc(baseName(g.path))}">${expanded ? "▾" : "▸"}</button><span class="ico">⎇</span><span class="t" title="${esc(tilde(g.path))}">${esc(baseName(g.path))}</span>${descs.length ? `<span class="badge">${descs.length} action${descs.length === 1 ? "" : "s"}</span>` : '<span class="faint">no actions</span>'}${g.bare ? '<span class="badge">bare</span>' : ""}${promisor}${run}${job ? `<span class="badge run">${esc(job.label || job.action)} running</span>` : ""}</div><div class="reason mono">${esc(tilde(g.path))}</div></div></td>
     <td class="num"><b>${esc(fmtSize(g.size))}</b></td>
     <td class="num">${esc(fmtNum(g.packs))}${g.pack_size != null ? `<div class="faint">${esc(fmtSize(g.pack_size))}</div>` : ""}${g.promisor_packs ? `<div class="faint"${g.promisor_overdue ? ' style="color:var(--caution)"' : ""}>${esc(fmtNum(g.promisor_packs))} promisor</div>` : ""}</td>
@@ -1265,10 +1477,7 @@ function gitRowHtml(r, i) {
     <td class="num"${g.loose_estimated ? ' title="estimated from a sample"' : ""}>${g.loose_estimated && g.loose_size != null ? "~" : ""}${esc(fmtSize(g.loose_size))}<div class="faint">${esc(fmtNum(g.loose_count))}</div></td>
     <td class="num" ${pw.length ? `title="${esc(pw.map(tilde).join("\n"))}"` : ""}>${esc(fmtNum(pw.length))}${g.worktrees != null ? `<div class="faint">of ${esc(fmtNum(g.worktrees))}</div>` : ""}</td>
     <td class="muted" title="${g.last_commit ? esc(new Date(g.last_commit * 1000).toLocaleString()) : ""}">${esc(ago(g.last_commit))}</td></tr>`;
-  if (expanded) h += `<tr class="actrow" data-i="${i}"><td colspan="${GIT_COLS.length}"><div class="actbtns">` + (descs.length ? descs.map((d) =>
-    `<button type="button" class="actbtn ${esc(d.safety || "")}" data-act="action" data-row="${i}" data-aid="${esc(d.id)}"${d.blocked || job ? " disabled" : ""} title="${esc(d.blocked ? "Blocked: " + d.blocked : job ? "Another action is running" : d.confirm || "")}">
-      <span class="al">${esc(d.label || d.id)}</span><span class="as">${esc(freesTxt(d))}${d.background ? " · runs in background" : ""}</span>${d.blocked ? `<span class="blockmsg">Blocked: ${esc(d.blocked)}</span>` : ""}</button>`).join("")
-    : `<span class="faint">No cleanup actions for this repository.</span>`) + `</div></td></tr>`;
+  if (expanded) h += `<tr class="actrow" id="git-details-${i}" data-i="${i}"><td colspan="${GIT_COLS.length}">${gitDetailHtml(r, i, job)}</td></tr>`;
   return h;
 }
 function renderGit(m) {
@@ -1290,6 +1499,23 @@ function renderGitTable() {
     case "commit": return g.last_commit || 0; default: return g.size || 0; } };
   list.sort((a, b) => { const x = v(a), y = v(b); return st.d * (typeof x === "string" ? x.localeCompare(y) : x - y); });
   renderRows(list, 0, (DATA.git_repos || []).length ? "Nothing matches the filter" : "No git repositories found in this scan (needs a full v2 scan).", gitRowHtml, GIT_COLS, st);
+}
+function toggleGit(path) {
+  const opening = !gitExpanded.has(path);
+  if (opening) gitExpanded.add(path); else gitExpanded.delete(path);
+  const scrollTop = $("#main").scrollTop;
+  renderGitTable();
+  $("#main").scrollTop = scrollTop;
+  const row = rows.find((r) => r.git && r.g.path === path);
+  if (row) {
+    const index = rows.indexOf(row);
+    const button = Array.from(document.querySelectorAll("#tablewrap [data-git-toggle]")).find((b) => b.dataset.gitToggle === path);
+    if (button) button.focus();
+    if (opening) {
+      const details = document.querySelector(`#git-details-${index} .git-detail`);
+      if (details) details.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
 }
 // ---------- bazel tab ----------
 // state badge -> [label, explanation]; "running"/"unreachable" come with a reason, the rest are plain
@@ -1738,7 +1964,8 @@ document.addEventListener("click", (e) => {
   const go = t.closest("[data-go]");
   if (go) { view = go.dataset.go; renderMain(); renderSidebar(); return; }
   const vb = t.closest("[data-view]");
-  if (vb) { view = vb.dataset.view; showAll = false; if (view === "disk") loadDisk(); if (view === "git" || view === "bazel" || view === "docker") pollJobs(); if (view === "docker") loadDocker(); renderMain(); renderSidebar(); return; }
+  if (vb) { view = vb.dataset.view; showAll = false; if (view === "disk") loadDisk(); if (view === "git" || view === "bazel" || view === "docker") pollJobs(); if (view === "docker") loadDocker(); if (view === "history") loadHistory(); renderMain(); renderSidebar(); return; }
+  if (t.closest("[data-history-refresh]")) { HISTORY = null; loadHistory(); renderMain(); return; }
   const bz = t.closest("[data-bz]");
   if (bz) { const it = BZ[+bz.dataset.bz]; if (it) openActionWithPreview(it.path, it.d, it.title); return; }
   const da = t.closest("[data-docker-act]");
@@ -1766,9 +1993,7 @@ document.addEventListener("click", (e) => {
   if (th) { toggleSort(th.dataset.sort); return; }
   const gitToggle = t.closest("[data-git-toggle]");
   if (gitToggle) {
-    const path = gitToggle.dataset.gitToggle;
-    if (gitExpanded.has(path)) gitExpanded.delete(path); else gitExpanded.add(path);
-    const s = $("#main").scrollTop; renderGitTable(); $("#main").scrollTop = s;
+    toggleGit(gitToggle.dataset.gitToggle);
     return;
   }
   const tr = t.closest("#tablewrap tbody tr[data-i], #tablewrap tbody tr.actrow");
@@ -1793,8 +2018,9 @@ document.addEventListener("click", (e) => {
     if (tr.classList.contains("actrow")) return;
     if (r.n.synthetic) return;
     if (r.n.link_root) { const lr = rootByLabel(r.n.link_root); if (lr) goRoot(lr); return; }
+    if (r.search) { showPath(r.n.path); return; }
     if (r.top || r.big) { showInContext(r); return; }
-    if (r.git) { showPath(r.g.path); return; }
+    if (r.git) { toggleGit(r.g.path); return; }
     drill(r.n);
     return;
   }
@@ -1814,7 +2040,7 @@ document.addEventListener("click", (e) => {
 function toggleSort(k) {
   const st = SORT[view] || SORT.folders;
   if (st.k === k) st.d = -st.d; else { st.k = k; st.d = (k === "name" || k === "app" || k === "safety" || k === "root") ? 1 : -1; }
-  if (view === "top") renderTop(); else if (view === "big") renderBigTable(); else if (view === "git") renderGitTable(); else renderTable();
+  if (view === "top") renderTop(); else if (view === "big") renderBigTable(); else if (view === "git") renderGitTable(); else if (view === "search") renderSearchResults(); else renderTable();
 }
 document.addEventListener("mousemove", (e) => {
   const tip = $("#tip");
@@ -1854,8 +2080,9 @@ document.addEventListener("keydown", (e) => {
       if (!r || r.n.synthetic) return;
       e.preventDefault();
       if (r.n.link_root) { const lr = rootByLabel(r.n.link_root); if (lr) goRoot(lr); }
+      else if (r.search) showPath(r.n.path);
       else if (r.top || r.big) showInContext(r);
-      else if (r.git) showPath(r.g.path);
+      else if (r.git) toggleGit(r.g.path);
       else drill(r.n);
     }
     return;

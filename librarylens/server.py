@@ -11,6 +11,7 @@ Endpoints:
   GET  /api/status        scan status (phase, current path, elapsed, cancelled, ...)
   GET  /api/disk          live disk.overview() (cached 30 s)
   GET  /api/jobs          action jobs, newest first
+  GET  /api/history       previous/current scan summaries and recent action log entries
   POST /api/scan          {"only": [labels]?, "max_depth"?}  start a (partial) scan in the background
   POST /api/scan/cancel   cancel the running scan (previous result is kept)
   POST /api/trash         {"path", "force"?}
@@ -30,6 +31,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -46,6 +48,9 @@ DISK_TTL_S = 30.0
 DOCKER_TTL_S = 5.0
 JOB_TAIL_LINES = 50
 MAX_FINISHED_JOBS = 30
+MAX_ACTION_HISTORY = 100
+ACTION_HISTORY_MAX_BYTES = 1 << 20
+ACTION_LOG_FILE = os.path.expanduser("~/.librarylens/actions.log")
 # The allow-list of actions (contract "Actions"); actions.ACTIONS / actions.ACTION_IDS extend it if present.
 KNOWN_ACTIONS = ("git_delete_temp_packs", "git_worktree_prune", "git_gc")
 GIT_TRASH_MSG = ("this is (inside) a git repository's .git folder — Move to Trash is not offered here; "
@@ -95,10 +100,16 @@ class App:
     """Server state: current ScanResult, scan status, jobs, token. ``modules`` lets tests inject stubs."""
 
     def __init__(self, result: Optional[dict] = None, modules: Optional[dict] = None,
-                 token: Optional[str] = None) -> None:
+                 token: Optional[str] = None, scan_history_path: Optional[str] = None,
+                 action_log_path: Optional[str] = None) -> None:
         self.token = token or secrets.token_urlsafe(32)
         self.result = result
         self.modules = dict(modules or {})
+        self.scan_history_path = scan_history_path
+        self.action_log_path = action_log_path or ACTION_LOG_FILE
+        self.history_lock = threading.RLock()
+        self.scan_history = {"previous": None, "current": self._scan_snapshot(result)}
+        self.history_error = None
         self.lock = threading.RLock()        # guards self.result (mutation + serialisation)
         self.trash_lock = threading.Lock()   # serialises trash / post-action updates
         self.slock = threading.RLock()       # guards self.status / scan bookkeeping
@@ -153,12 +164,144 @@ class App:
                 self.result = r
                 self.result_gen += 1
                 self.version += 1
+            self._load_scan_history(r)
             if "bazel" not in r:
                 # A cache written by an older LibraryLens: re-annotate it (apps, detectors including
                 # Bazel, insights) instead of showing empty tabs until the user rescans. In the
                 # background, because detectors read the filesystem.
                 threading.Thread(target=self._upgrade_cache, args=(r,), daemon=True,
                                  name="librarylens-upgrade").start()
+
+    @staticmethod
+    def _scan_snapshot(result: Optional[dict]) -> Optional[dict]:
+        if not isinstance(result, dict):
+            return None
+        summary = result.get("summary") or {}
+        roots = []
+        for root in result.get("roots") or []:
+            if not isinstance(root, dict) or not isinstance(root.get("path"), str):
+                continue
+            roots.append({"label": root.get("label") or root.get("name") or "",
+                          "path": root["path"], "size": root.get("size") or 0})
+        repos = []
+        for repo in result.get("git_repos") or []:
+            if not isinstance(repo, dict) or not isinstance(repo.get("path"), str):
+                continue
+            repos.append({"path": repo["path"], "size": repo.get("size") or 0,
+                          "garbage_size": repo.get("garbage_size") or 0})
+        candidates = []
+        for candidate in summary.get("top_candidates") or []:
+            if not isinstance(candidate, dict) or not isinstance(candidate.get("path"), str):
+                continue
+            candidates.append({"path": candidate["path"], "size": candidate.get("size") or 0,
+                               "reason": candidate.get("reason") or ""})
+        return {"scanned_at": result.get("scanned_at"), "duration_s": result.get("duration_s"),
+                "total": summary.get("total") or 0, "reclaimable": summary.get("reclaimable") or 0,
+                "roots": roots, "git_repos": repos, "top_candidates": candidates}
+
+    def _write_scan_history(self) -> None:
+        if not self.scan_history_path:
+            return
+        directory = os.path.dirname(self.scan_history_path)
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(self.scan_history_path) + ".",
+                                   suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, **self.scan_history}, f, separators=(",", ":"), ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.scan_history_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _load_scan_history(self, result: Optional[dict] = None) -> None:
+        if not self.scan_history_path:
+            return
+        with self.history_lock:
+            try:
+                with open(self.scan_history_path, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                if (not isinstance(saved, dict) or saved.get("version") != 1
+                        or not isinstance(saved.get("previous"), (dict, type(None)))
+                        or not isinstance(saved.get("current"), (dict, type(None)))):
+                    raise ValueError("unsupported scan history format")
+                self.scan_history = {"previous": saved["previous"], "current": saved["current"]}
+            except FileNotFoundError:
+                self.scan_history = {"previous": None, "current": None}
+            except (OSError, ValueError) as e:
+                self.history_error = "Could not read scan history: %s" % e
+                return
+
+            current = self._scan_snapshot(result)
+            saved_current = self.scan_history.get("current")
+            if current and (not saved_current or current.get("scanned_at") != saved_current.get("scanned_at")):
+                self.scan_history = {"previous": saved_current, "current": current}
+                try:
+                    self._write_scan_history()
+                except OSError as e:
+                    self.history_error = "Could not save scan history: %s" % e
+                    print("librarylens: " + self.history_error, file=sys.stderr)
+                else:
+                    self.history_error = None
+
+    def _record_scan(self, previous_result: Optional[dict], current_result: dict) -> None:
+        previous = self._scan_snapshot(previous_result)
+        current = self._scan_snapshot(current_result)
+        with self.history_lock:
+            saved_current = self.scan_history.get("current")
+            if saved_current and previous and saved_current.get("scanned_at") == previous.get("scanned_at"):
+                previous = saved_current
+            elif previous is None:
+                previous = saved_current
+            self.scan_history = {"previous": previous, "current": current}
+            try:
+                self._write_scan_history()
+            except OSError as e:
+                self.history_error = "Could not save scan history: %s" % e
+                print("librarylens: " + self.history_error, file=sys.stderr)
+            else:
+                self.history_error = None
+
+    def _read_action_history(self) -> list:
+        try:
+            with open(self.action_log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                end = f.tell()
+                start = max(0, end - ACTION_HISTORY_MAX_BYTES)
+                f.seek(start)
+                raw = f.read(ACTION_HISTORY_MAX_BYTES)
+        except FileNotFoundError:
+            return []
+        except OSError as e:
+            raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "Could not read action history: %s" % e)
+
+        if start:
+            first_newline = raw.find(b"\n")
+            raw = raw[first_newline + 1:] if first_newline >= 0 else b""
+        if raw and not raw.endswith(b"\n"):
+            last_newline = raw.rfind(b"\n")
+            raw = raw[:last_newline + 1] if last_newline >= 0 else b""
+        entries = []
+        for line in raw.splitlines()[-MAX_ACTION_HISTORY:]:
+            try:
+                entry = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as e:
+                raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "Action history contains invalid JSON: %s" % e)
+            if not isinstance(entry, dict):
+                raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "Action history entry is not an object")
+            entries.append(entry)
+        return list(reversed(entries))
+
+    def history_json(self) -> dict:
+        with self.history_lock:
+            scan = {"previous": self.scan_history.get("previous"), "current": self.scan_history.get("current")}
+            error = self.history_error
+        return {"scan": scan, "actions": self._read_action_history(), "error": error}
 
     def _refresh_git_activity(self, result: dict, path: Optional[str] = None) -> None:
         """Refresh both the repository list and the independent tree copies in scan.json."""
@@ -279,7 +422,7 @@ class App:
 
     def _run_scan(self, pipeline, max_depth: Optional[int], only: Optional[list],
                   cancel: threading.Event) -> None:
-        state, error, followup = "done", None, []
+        state, error, followup, previous_result = "done", None, [], None
         try:
             with self.lock:
                 # Trash/action threads keep changing self.result while the scan runs: from here on
@@ -297,6 +440,7 @@ class App:
                 raise RuntimeError("the scan pipeline returned no result")
             with self.lock:
                 changes, self._journal = self._journal or [], None
+                previous_result = self.result
                 if changes and self.result is not None:
                     followup = self._replay(changes, r, self.result)
                     # summary only (the pipeline just ran the rest), and save: the old result may have
@@ -305,6 +449,7 @@ class App:
                 self.result = r
                 self.result_gen += 1
                 self.version += 1
+            self._record_scan(previous_result, r)
         except Exception as e:
             if self._is_cancel(e, cancel):
                 state = "cancelled"
@@ -1227,6 +1372,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, self.app.disk_overview())
             elif path == "/api/jobs":
                 self._json(HTTPStatus.OK, self.app.jobs_json())
+            elif path == "/api/history":
+                self._json(HTTPStatus.OK, self.app.history_json())
             elif path == "/api/docker":
                 self._json(HTTPStatus.OK, self.app.docker_status())
             elif path == "/favicon.ico":
@@ -1311,7 +1458,7 @@ def make_server(app: App, host: str = "127.0.0.1", port: int = 8765, tries: int 
 
 
 def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
-    app = App()
+    app = App(scan_history_path=os.path.expanduser("~/.librarylens/scan-history.json"))
     app.load_cache()
     httpd = make_server(app, host, port)
     url = "http://127.0.0.1:%d/" % httpd.server_address[1]
